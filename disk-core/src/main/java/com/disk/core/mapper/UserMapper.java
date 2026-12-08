@@ -13,4 +13,10 @@ public interface UserMapper extends BaseMapper<UserEntity> {
     @Update("UPDATE users SET used_quota = used_quota + #{delta} " +
             "WHERE id = #{userId} AND used_quota + #{delta} <= quota_limit")
     int incrementQuotaIfEnough(@Param("userId") long userId, @Param("delta") long delta);
+
+    /**
+     * 原子返还已用配额（永久删除文件时调用，防减成负数）。
+     */
+    @Update("UPDATE users SET used_quota = GREATEST(0, used_quota - #{delta}) WHERE id = #{userId}")
+    int decrementQuotaSafely(@Param("userId") long userId, @Param("delta") long delta);
 }

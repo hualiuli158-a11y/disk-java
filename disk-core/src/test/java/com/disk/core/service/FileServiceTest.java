@@ -14,6 +14,7 @@ import com.disk.core.mapper.FileMapper;
 import com.disk.core.mapper.FileVersionMapper;
 import com.disk.core.mapper.PhysicalFileMapper;
 import com.disk.core.mapper.UserMapper;
+import com.disk.core.outbox.OutboxEventWriter;
 import com.disk.storage.ObjectStorageClient;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -52,6 +53,7 @@ class FileServiceTest {
     @Mock private RedisQuotaGuard quotaGuard;
     @Mock private FileMetadataCache metadataCache;
     @Mock private TransactionTemplate transactionTemplate;
+    @Mock private OutboxEventWriter outboxEventWriter;
 
     private FileService fileService;
 
@@ -61,7 +63,7 @@ class FileServiceTest {
         fileService = new FileService(
                 fileMapper, physicalFileMapper, fileVersionMapper, userMapper,
                 folderService, storageClient, concurrencyGuard, quotaGuard,
-                metadataCache, transactionTemplate, props
+                metadataCache, transactionTemplate, outboxEventWriter, props
         );
 
         // 让 TransactionTemplate 直接执行回调

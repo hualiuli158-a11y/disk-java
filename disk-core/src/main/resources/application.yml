@@ -23,6 +23,20 @@ spring:
       port: ${REDIS_PORT:6379}
       password: ${REDIS_PASSWORD:}
       timeout: 3000ms
+  rabbitmq:
+    host: ${RABBITMQ_HOST:127.0.0.1}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USER:disk}
+    password: ${RABBITMQ_PASSWORD:disk123456}
+    listener:
+      simple:
+        auto-startup: ${RABBITMQ_LISTENER_AUTO_START:true}
+        default-requeue-rejected: false
+        retry:
+          enabled: true
+          max-attempts: 3
+          initial-interval: 2000ms
+          multiplier: 2.0
   servlet:
     multipart:
       max-file-size: 100MB
@@ -52,6 +66,12 @@ disk:
     max-file-bytes: 104857600
     concurrent-per-user: 2
     concurrent-global: 16
+  jobs:
+    outbox-relay-enabled: ${OUTBOX_RELAY_ENABLED:true}
+    outbox-relay-delay-ms: 5000
+    trash-expire-cron: "0 0/10 * * * ?"
+    orphan-sweep-cron: "0 30 3 * * ?"
+    orphan-grace-minutes: 10
 
 management:
   endpoints:

@@ -15,6 +15,7 @@ import com.disk.core.mapper.FileMapper;
 import com.disk.core.mapper.FileVersionMapper;
 import com.disk.core.mapper.PhysicalFileMapper;
 import com.disk.core.mapper.UserMapper;
+import com.disk.core.outbox.OutboxEventWriter;
 import com.disk.storage.ObjectStorageClient;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -59,6 +60,7 @@ public class FileService {
     private final RedisQuotaGuard quotaGuard;
     private final FileMetadataCache metadataCache;
     private final TransactionTemplate transactionTemplate;
+    private final OutboxEventWriter outboxEventWriter;
     private final DiskProperties properties;
 
     public record UploadResult(
@@ -329,8 +331,10 @@ public class FileService {
             try {
                 storageClient.delete(newlyStoredKey);
             } catch (Exception ex) {
-                // 阶段 3 将改为写入本地消息表/MQ 异步补偿清理，避免孤儿对象残留
-                log.error("Compensating delete failed for orphan object key={}: {}", newlyStoredKey, ex.getMessage());
+                // 同步补偿删除失败时，写入本地消息表交由 MQ 异步重试，防止孤儿对象残留
+                log.warn("Sync compensating delete failed for key={}, falling back to outbox: {}",
+                        newlyStoredKey, ex.getMessage());
+                outboxEventWriter.enqueueStorageDelete(newlyStoredKey, "upload_tx_compensation");
             }
         }
     }

@@ -3,7 +3,9 @@ package com.disk.core.controller;
 import com.disk.common.auth.UserContext;
 import com.disk.core.cache.FileMetadataCache;
 import com.disk.core.entity.FileEntity;
+import com.disk.core.entity.TrashEntryEntity;
 import com.disk.core.service.FileService;
+import com.disk.core.service.TrashService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
@@ -15,6 +17,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -35,6 +38,7 @@ import java.util.Map;
 public class FileController {
 
     private final FileService fileService;
+    private final TrashService trashService;
 
     public record InstantUploadRequest(@NotNull Long folderId, @NotBlank String name, @NotBlank String sha256) {}
     public record RenameFileRequest(@NotBlank String name) {}
@@ -90,5 +94,10 @@ public class FileController {
     public FileEntity moveFile(@PathVariable("id") long fileId,
                                @Valid @RequestBody MoveFileRequest req) {
         return fileService.moveFile(UserContext.requireUserId(), fileId, req.targetFolderId());
+    }
+
+    @DeleteMapping("/{id}")
+    public TrashEntryEntity deleteFile(@PathVariable("id") long fileId) {
+        return trashService.softDeleteFile(UserContext.requireUserId(), fileId);
     }
 }
