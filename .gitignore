@@ -1,0 +1,26 @@
+target/
+!.mvn/wrapper/maven-wrapper.jar
+!**/src/main/**/target/
+!**/src/test/**/target/
+
+### IntelliJ IDEA ###
+.idea/
+*.iws
+*.iml
+*.ipr
+out/
+
+### VS Code ###
+.vscode/
+
+### Environment & Secrets ###
+.env
+*.pem
+*.key
+*.crt
+*.p12
+local-storage/
+
+### OS ###
+.DS_Store
+Thumbs.db

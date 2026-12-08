@@ -1,0 +1,60 @@
+server:
+  port: ${PORT:8080}
+  tomcat:
+    threads:
+      min-spare: 16
+      max: 200
+    accept-count: 100
+
+spring:
+  application:
+    name: disk-core
+  datasource:
+    url: jdbc:mysql://${DB_HOST:127.0.0.1}:${DB_PORT:3306}/${DB_NAME:disk}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
+    username: ${DB_USER:root}
+    password: ${DB_PASSWORD:root123456}
+    hikari:
+      minimum-idle: 5
+      maximum-pool-size: 20
+      connection-timeout: 5000
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      timeout: 3000ms
+  servlet:
+    multipart:
+      max-file-size: 100MB
+      max-request-size: 105MB
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+
+disk:
+  jwt:
+    secret: ${JWT_SECRET:0123456789abcdef0123456789abcdef}
+    issuer: ${JWT_ISSUER:disk}
+    expire: 24h
+  storage:
+    # local（本地开发）或 grpc（对接线上 C++ storage/ gRPC 节点）
+    type: ${STORAGE_TYPE:local}
+    local-root: ${STORAGE_LOCAL_ROOT:./local-storage}
+    grpc-host: ${STORAGE_GRPC_HOST:127.0.0.1}
+    grpc-port: ${STORAGE_GRPC_PORT:50051}
+    grpc-tls-enabled: ${STORAGE_GRPC_TLS_ENABLED:false}
+    grpc-ca-cert-path: ${STORAGE_GRPC_CA_CERT:}
+    grpc-client-cert-path: ${STORAGE_GRPC_CLIENT_CERT:}
+    grpc-client-key-path: ${STORAGE_GRPC_CLIENT_KEY:}
+    grpc-timeout-seconds: 300
+  upload:
+    max-file-bytes: 104857600
+    concurrent-per-user: 2
+    concurrent-global: 16
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
