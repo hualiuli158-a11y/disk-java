@@ -34,6 +34,6 @@ mvn spring-boot:run
 ## 演进路线
 
 - [x] **阶段 1**：多模块工程骨架、`object_storage.proto` Java 流式 gRPC 客户端（支持 mTLS）、6 张核心表实体与账号/健康检查链路
-- [ ] **阶段 2**：接入 `disk-common/src/main/resources/lua/` 实现分布式并发上传限流与 Redis Lua 原子预扣配额；秒传 + 分片上传 + Redisson 分布式锁合并；Caffeine + Redis 多级缓存
+- [x] **阶段 2**：接入 `disk-common/src/main/resources/lua/` 实现分布式并发上传限流与 Redis Lua 原子预扣配额；目录管理（防循环移动）、文件流式上传/下载/秒传、编程式短事务与失败补偿、Caffeine + Redis 二级元数据缓存
 - [ ] **阶段 3**：本地消息表 + MQ 异步调用 C++ 存储节点 `Delete`（消费幂等 + 死信重试）；异步缩略图生成；XXL-JOB 游标分页 `List` 扫描孤儿对象与回收站自动过期清理
 - [ ] **阶段 4**：拆分 `disk-gateway`、多实例集群部署、JMeter/wrk 对比压测（Java 集群版 vs Go/C++ 单机版）与 JVM/Tomcat/HikariCP 调优报告

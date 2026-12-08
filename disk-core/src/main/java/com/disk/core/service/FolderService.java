@@ -1,0 +1,165 @@
+package com.disk.core.service;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.disk.common.exception.BizException;
+import com.disk.common.exception.ErrorCode;
+import com.disk.core.entity.FileEntity;
+import com.disk.core.entity.FolderEntity;
+import com.disk.core.mapper.FileMapper;
+import com.disk.core.mapper.FolderMapper;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Objects;
+
+@Service
+@RequiredArgsConstructor
+public class FolderService {
+
+    private final FolderMapper folderMapper;
+    private final FileMapper fileMapper;
+
+    public record FolderContents(FolderEntity folder, List<FolderEntity> folders, List<FileEntity> files) {}
+
+    public FolderEntity getRootFolder(long userId) {
+        FolderEntity root = folderMapper.selectOne(new LambdaQueryWrapper<FolderEntity>()
+                .eq(FolderEntity::getUserId, userId)
+                .isNull(FolderEntity::getParentId)
+                .eq(FolderEntity::getDeletionKey, ""));
+        if (root == null) {
+            throw new BizException(ErrorCode.NOT_FOUND, "用户根目录不存在");
+        }
+        return root;
+    }
+
+    public FolderEntity requireActiveFolder(long userId, long folderId) {
+        FolderEntity folder = folderMapper.selectOne(new LambdaQueryWrapper<FolderEntity>()
+                .eq(FolderEntity::getId, folderId)
+                .eq(FolderEntity::getUserId, userId)
+                .eq(FolderEntity::getDeletionKey, ""));
+        if (folder == null) {
+            throw new BizException(ErrorCode.NOT_FOUND, "目录不存在或无权限访问");
+        }
+        return folder;
+    }
+
+    public List<FolderEntity> listChildren(long userId, long parentId) {
+        requireActiveFolder(userId, parentId);
+        return folderMapper.selectList(new LambdaQueryWrapper<FolderEntity>()
+                .eq(FolderEntity::getUserId, userId)
+                .eq(FolderEntity::getParentId, parentId)
+                .eq(FolderEntity::getDeletionKey, "")
+                .orderByAsc(FolderEntity::getName));
+    }
+
+    public FolderContents listContents(long userId, long folderId) {
+        FolderEntity folder = requireActiveFolder(userId, folderId);
+        List<FolderEntity> childFolders = folderMapper.selectList(new LambdaQueryWrapper<FolderEntity>()
+                .eq(FolderEntity::getUserId, userId)
+                .eq(FolderEntity::getParentId, folderId)
+                .eq(FolderEntity::getDeletionKey, "")
+                .orderByAsc(FolderEntity::getName));
+        List<FileEntity> childFiles = fileMapper.selectList(new LambdaQueryWrapper<FileEntity>()
+                .eq(FileEntity::getUserId, userId)
+                .eq(FileEntity::getFolderId, folderId)
+                .eq(FileEntity::getDeletionKey, "")
+                .orderByAsc(FileEntity::getName));
+        return new FolderContents(folder, childFolders, childFiles);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public FolderEntity createChildFolder(long userId, long parentId, String rawName) {
+        String name = normalizeName(rawName);
+        requireActiveFolder(userId, parentId);
+        assertNoSiblingConflict(userId, parentId, name, null);
+
+        LocalDateTime now = LocalDateTime.now();
+        FolderEntity folder = new FolderEntity();
+        folder.setUserId(userId);
+        folder.setParentId(parentId);
+        folder.setName(name);
+        folder.setDeletionKey("");
+        folder.setCreatedAt(now);
+        folder.setUpdatedAt(now);
+        folderMapper.insert(folder);
+        return folder;
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public FolderEntity renameFolder(long userId, long folderId, String rawNewName) {
+        String newName = normalizeName(rawNewName);
+        FolderEntity folder = requireActiveFolder(userId, folderId);
+        if (folder.getParentId() == null) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "不允许重命名根目录");
+        }
+        assertNoSiblingConflict(userId, folder.getParentId(), newName, folderId);
+
+        folder.setName(newName);
+        folder.setUpdatedAt(LocalDateTime.now());
+        folderMapper.updateById(folder);
+        return folder;
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public FolderEntity moveFolder(long userId, long folderId, long targetParentId) {
+        FolderEntity folder = requireActiveFolder(userId, folderId);
+        if (folder.getParentId() == null) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "不允许移动根目录");
+        }
+        if (folderId == targetParentId) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "不能将目录移动到自身");
+        }
+        FolderEntity targetParent = requireActiveFolder(userId, targetParentId);
+
+        // 向上回溯目标目录的父链，防止将目录移动到自己的子树下形成环
+        Long cursorParentId = targetParent.getParentId();
+        int guard = 0;
+        while (cursorParentId != null) {
+            if (cursorParentId == folderId) {
+                throw new BizException(ErrorCode.BAD_REQUEST, "不能将目录移动到其子目录下");
+            }
+            if (++guard > 256) {
+                throw new BizException(ErrorCode.INTERNAL_ERROR, "目录层级超过最大深度限制");
+            }
+            FolderEntity ancestor = folderMapper.selectById(cursorParentId);
+            cursorParentId = (ancestor != null) ? ancestor.getParentId() : null;
+        }
+
+        if (!Objects.equals(folder.getParentId(), targetParentId)) {
+            assertNoSiblingConflict(userId, targetParentId, folder.getName(), folderId);
+            folder.setParentId(targetParentId);
+            folder.setUpdatedAt(LocalDateTime.now());
+            folderMapper.updateById(folder);
+        }
+        return folder;
+    }
+
+    private void assertNoSiblingConflict(long userId, long parentId, String name, Long excludeId) {
+        LambdaQueryWrapper<FolderEntity> wrapper = new LambdaQueryWrapper<FolderEntity>()
+                .eq(FolderEntity::getUserId, userId)
+                .eq(FolderEntity::getParentId, parentId)
+                .eq(FolderEntity::getName, name)
+                .eq(FolderEntity::getDeletionKey, "");
+        if (excludeId != null) {
+            wrapper.ne(FolderEntity::getId, excludeId);
+        }
+        Long count = folderMapper.selectCount(wrapper);
+        if (count != null && count > 0) {
+            throw new BizException(ErrorCode.CONFLICT, "目标目录下已存在同名文件夹: " + name);
+        }
+    }
+
+    private String normalizeName(String rawName) {
+        if (rawName == null || rawName.isBlank()) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "名称不能为空");
+        }
+        String trimmed = rawName.trim();
+        if (trimmed.contains("/") || trimmed.contains("\\") || trimmed.equals(".") || trimmed.equals("..")) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "目录名包含非法字符");
+        }
+        return trimmed;
+    }
+}

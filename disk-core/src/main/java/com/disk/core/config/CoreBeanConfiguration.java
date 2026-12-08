@@ -1,11 +1,14 @@
 package com.disk.core.config;
 
 import com.disk.common.auth.JwtService;
+import com.disk.common.concurrency.RedisQuotaGuard;
+import com.disk.common.concurrency.RedisUploadConcurrencyGuard;
 import com.disk.storage.GrpcObjectStorageClient;
 import com.disk.storage.LocalObjectStorageClient;
 import com.disk.storage.ObjectStorageClient;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 
@@ -41,5 +44,23 @@ public class CoreBeanConfiguration {
             );
         }
         return new LocalObjectStorageClient(Path.of(s.getLocalRoot()));
+    }
+
+    @Bean
+    public RedisUploadConcurrencyGuard redisUploadConcurrencyGuard(
+            StringRedisTemplate redisTemplate,
+            DiskProperties properties) {
+        DiskProperties.Upload u = properties.getUpload();
+        return new RedisUploadConcurrencyGuard(
+                redisTemplate,
+                u.getConcurrentPerUser(),
+                u.getConcurrentGlobal(),
+                300L
+        );
+    }
+
+    @Bean
+    public RedisQuotaGuard redisQuotaGuard(StringRedisTemplate redisTemplate) {
+        return new RedisQuotaGuard(redisTemplate);
     }
 }
