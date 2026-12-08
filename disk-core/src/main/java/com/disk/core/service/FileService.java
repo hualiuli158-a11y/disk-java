@@ -15,6 +15,7 @@ import com.disk.core.mapper.FileMapper;
 import com.disk.core.mapper.FileVersionMapper;
 import com.disk.core.mapper.PhysicalFileMapper;
 import com.disk.core.mapper.UserMapper;
+import com.disk.core.observability.DiskMetrics;
 import com.disk.core.outbox.OutboxEventWriter;
 import com.disk.storage.ObjectStorageClient;
 import lombok.RequiredArgsConstructor;
@@ -61,6 +62,7 @@ public class FileService {
     private final FileMetadataCache metadataCache;
     private final TransactionTemplate transactionTemplate;
     private final OutboxEventWriter outboxEventWriter;
+    private final DiskMetrics diskMetrics;
     private final DiskProperties properties;
 
     public record UploadResult(
@@ -114,8 +116,11 @@ public class FileService {
             String storageKeyToUse;
             if (!instant) {
                 storageKeyToUse = "blobs/" + sha256.substring(0, 2) + "/" + sha256 + "-" + UUID.randomUUID();
+                long putStart = System.nanoTime();
                 try (InputStream in = Files.newInputStream(tempFile)) {
                     storageClient.put(storageKeyToUse, in);
+                } finally {
+                    diskMetrics.recordStoragePutDuration(System.nanoTime() - putStart);
                 }
                 newlyStoredKey = storageKeyToUse;
             } else {
@@ -135,15 +140,19 @@ public class FileService {
             // 事务成功后不再需要补偿删除对象
             newlyStoredKey = null;
             quotaReserved = false;
+            diskMetrics.recordUpload(true, instant);
 
             return new UploadResult(createdFile.getId(), folderId, fileName, actualSize, sha256, instant);
         } catch (BizException e) {
+            diskMetrics.recordUpload(false, false);
             compensateFailure(userId, declaredSize, quotaReserved, newlyStoredKey);
             throw e;
         } catch (IOException e) {
+            diskMetrics.recordUpload(false, false);
             compensateFailure(userId, declaredSize, quotaReserved, newlyStoredKey);
             throw new BizException(ErrorCode.STORAGE_ERROR, "写入对象存储失败: " + e.getMessage());
         } catch (RuntimeException e) {
+            diskMetrics.recordUpload(false, false);
             compensateFailure(userId, declaredSize, quotaReserved, newlyStoredKey);
             throw e;
         } finally {

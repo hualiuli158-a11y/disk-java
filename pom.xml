@@ -22,6 +22,7 @@
         <module>disk-common</module>
         <module>disk-storage-grpc</module>
         <module>disk-core</module>
+        <module>disk-gateway</module>
     </modules>
 
     <properties>
@@ -30,6 +31,7 @@
         <maven.compiler.target>21</maven.compiler.target>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 
+        <spring-cloud.version>2023.0.3</spring-cloud.version>
         <mybatis-plus.version>3.5.7</mybatis-plus.version>
         <jjwt.version>0.12.6</jjwt.version>
         <grpc.version>1.66.0</grpc.version>
@@ -41,6 +43,14 @@
 
     <dependencyManagement>
         <dependencies>
+            <dependency>
+                <groupId>org.springframework.cloud</groupId>
+                <artifactId>spring-cloud-dependencies</artifactId>
+                <version>${spring-cloud.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+
             <dependency>
                 <groupId>com.disk</groupId>
                 <artifactId>disk-common</artifactId>

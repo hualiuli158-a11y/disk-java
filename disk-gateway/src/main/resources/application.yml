@@ -1,0 +1,47 @@
+server:
+  port: ${GATEWAY_PORT:8000}
+
+spring:
+  application:
+    name: disk-gateway
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+  cloud:
+    gateway:
+      routes:
+        - id: disk-core-auth
+          uri: ${DISK_CORE_URI:http://127.0.0.1:8080}
+          predicates:
+            - Path=/login,/register,/livez,/readyz
+          filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: 20
+                redis-rate-limiter.burstCapacity: 40
+                key-resolver: "#{@userOrIpKeyResolver}"
+
+        - id: disk-core-api
+          uri: ${DISK_CORE_URI:http://127.0.0.1:8080}
+          predicates:
+            - Path=/api/**
+          filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: 100
+                redis-rate-limiter.burstCapacity: 200
+                key-resolver: "#{@userOrIpKeyResolver}"
+
+disk:
+  jwt:
+    secret: ${JWT_SECRET:0123456789abcdef0123456789abcdef}
+    issuer: ${JWT_ISSUER:disk}
+    expire: 24h
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus

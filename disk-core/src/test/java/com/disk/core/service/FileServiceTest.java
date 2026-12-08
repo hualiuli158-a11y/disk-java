@@ -14,8 +14,10 @@ import com.disk.core.mapper.FileMapper;
 import com.disk.core.mapper.FileVersionMapper;
 import com.disk.core.mapper.PhysicalFileMapper;
 import com.disk.core.mapper.UserMapper;
+import com.disk.core.observability.DiskMetrics;
 import com.disk.core.outbox.OutboxEventWriter;
 import com.disk.storage.ObjectStorageClient;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -63,7 +65,8 @@ class FileServiceTest {
         fileService = new FileService(
                 fileMapper, physicalFileMapper, fileVersionMapper, userMapper,
                 folderService, storageClient, concurrencyGuard, quotaGuard,
-                metadataCache, transactionTemplate, outboxEventWriter, props
+                metadataCache, transactionTemplate, outboxEventWriter,
+                new DiskMetrics(new SimpleMeterRegistry()), props
         );
 
         // 让 TransactionTemplate 直接执行回调
