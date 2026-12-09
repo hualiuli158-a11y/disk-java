@@ -81,22 +81,22 @@ public class FileController {
                 .orElseGet(() -> ResponseEntity.ok(Map.of("hit", false)));
     }
 
-    @Operation(summary = "流式下载文件", description = "支持 ETag/If-None-Match 304 协商缓存")
+    @Operation(summary = "流式下载文件", description = "支持 ETag/If-None-Match 304 协商缓存与文本类 Gzip 压缩")
     @GetMapping("/{id}/download")
-    public void downloadFile(@PathVariable("id") long fileId,HttpServletRequest request, HttpServletResponse response) throws IOException {
+    public void downloadFile(@PathVariable("id") long fileId, HttpServletRequest request, HttpServletResponse response) throws IOException {
         FileMetadataCache.FileDownloadMeta meta = fileService.getDownloadMeta(UserContext.requireUserId(), fileId);
         String etag = "\"" + meta.sha256() + "\"";
         String ifNoneMatch = request.getHeader(HttpHeaders.IF_NONE_MATCH);
-        if (etag.equals(ifNoneMatch)) {
+        response.setHeader(HttpHeaders.ETAG, etag);
+        response.setHeader("X-File-SHA256", meta.sha256());
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "private, no-cache");
+        if (ifNoneMatch != null && etag.equals(ifNoneMatch.trim())) {
             response.setStatus(HttpStatus.NOT_MODIFIED.value());
             return;
         }
 
         response.setStatus(HttpStatus.OK.value());
-        response.setContentType(MediaType.APPLICATION_OCTET_STREAM_VALUE);
-        response.setHeader(HttpHeaders.ETAG, etag);
-        response.setHeader("X-File-SHA256", meta.sha256());
-        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
+        response.setContentType(resolveDownloadContentType(meta.name()));
         response.setContentLengthLong(meta.size());
         ContentDisposition disposition = ContentDisposition.attachment()
                 .filename(meta.name(), StandardCharsets.UTF_8)
@@ -104,6 +104,34 @@ public class FileController {
         response.setHeader(HttpHeaders.CONTENT_DISPOSITION, disposition.toString());
 
         fileService.streamDownload(meta, response.getOutputStream());
+    }
+
+    private String resolveDownloadContentType(String fileName) {
+        if (fileName == null) {
+            return MediaType.APPLICATION_OCTET_STREAM_VALUE;
+        }
+        String lower = fileName.toLowerCase();
+        if (lower.endsWith(".md") || lower.endsWith(".markdown")) {
+            return "text/markdown; charset=utf-8";
+        }
+        if (lower.endsWith(".csv")) {
+            return "text/csv; charset=utf-8";
+        }
+        if (lower.endsWith(".json")) {
+            return "application/json; charset=utf-8";
+        }
+        if (lower.endsWith(".svg")) {
+            return "image/svg+xml";
+        }
+        if (lower.endsWith(".txt") || lower.endsWith(".log") || lower.endsWith(".yml") || lower.endsWith(".yaml")
+                || lower.endsWith(".xml") || lower.endsWith(".html") || lower.endsWith(".css")
+                || lower.endsWith(".js") || lower.endsWith(".ts") || lower.endsWith(".tsx") || lower.endsWith(".jsx")
+                || lower.endsWith(".java") || lower.endsWith(".go") || lower.endsWith(".py")
+                || lower.endsWith(".c") || lower.endsWith(".cpp") || lower.endsWith(".h") || lower.endsWith(".sh")
+                || lower.endsWith(".sql") || lower.endsWith(".ini") || lower.endsWith(".conf")) {
+            return "text/plain; charset=utf-8";
+        }
+        return MediaType.APPLICATION_OCTET_STREAM_VALUE;
     }
 
     @Operation(summary = "重命名文件")
