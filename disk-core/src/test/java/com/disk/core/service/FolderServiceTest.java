@@ -2,6 +2,7 @@ package com.disk.core.service;
 
 import com.disk.common.exception.BizException;
 import com.disk.common.exception.ErrorCode;
+import com.disk.core.cache.RootFolderCache;
 import com.disk.core.entity.FolderEntity;
 import com.disk.core.mapper.FileMapper;
 import com.disk.core.mapper.FolderMapper;
@@ -22,6 +23,8 @@ class FolderServiceTest {
     private FolderMapper folderMapper;
     @Mock
     private FileMapper fileMapper;
+    @Mock
+    private RootFolderCache rootFolderCache;
 
     @InjectMocks
     private FolderService folderService;

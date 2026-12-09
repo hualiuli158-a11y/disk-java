@@ -9,6 +9,7 @@ import org.springframework.data.redis.core.script.DefaultRedisScript;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.LongSupplier;
 
 /**
@@ -21,6 +22,7 @@ public class RedisQuotaGuard {
 
     private static final String QUOTA_KEY_PREFIX = "disk:quota:used:";
     private static final Duration CACHE_TTL = Duration.ofMinutes(10);
+    private static final int TTL_JITTER_SECONDS = 120;
 
     private final StringRedisTemplate redisTemplate;
     private final DefaultRedisScript<Long> reserveScript;
@@ -54,9 +56,10 @@ public class RedisQuotaGuard {
                     String.valueOf(quotaLimit)
             );
             if (res != null && res == -1L) {
-                // 缓存未初始化：回源 MySQL 加载当前已用配额（SET NX 防止覆盖并发更新）
+                // 缓存未初始化：回源 MySQL 加载当前已用配额（SET NX 防止覆盖并发更新，TTL 叠加随机抖动防雪崩）
                 long currentUsed = dbUsedQuotaLoader.getAsLong();
-                redisTemplate.opsForValue().setIfAbsent(key, String.valueOf(currentUsed), CACHE_TTL);
+                Duration ttl = CACHE_TTL.plusSeconds(ThreadLocalRandom.current().nextInt(TTL_JITTER_SECONDS + 1));
+                redisTemplate.opsForValue().setIfAbsent(key, String.valueOf(currentUsed), ttl);
                 res = redisTemplate.execute(
                         reserveScript,
                         List.of(key),

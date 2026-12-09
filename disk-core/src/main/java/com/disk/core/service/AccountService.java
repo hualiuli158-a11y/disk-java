@@ -2,6 +2,7 @@ package com.disk.core.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.disk.common.auth.JwtService;
+import com.disk.common.concurrency.RedisLoginAttemptGuard;
 import com.disk.common.exception.BizException;
 import com.disk.common.exception.ErrorCode;
 import com.disk.core.entity.FolderEntity;
@@ -25,6 +26,7 @@ public class AccountService {
     private final FolderMapper folderMapper;
     private final PasswordEncoder passwordEncoder;
     private final JwtService jwtService;
+    private final RedisLoginAttemptGuard loginAttemptGuard;
 
     public record AuthResult(long userId, String username, String accessToken) {}
 
@@ -60,11 +62,14 @@ public class AccountService {
     }
 
     public AuthResult login(String username, String rawPassword) {
+        loginAttemptGuard.assertNotLocked(username);
         UserEntity user = userMapper.selectOne(new LambdaQueryWrapper<UserEntity>()
                 .eq(UserEntity::getUsername, username));
         if (user == null || !passwordEncoder.matches(rawPassword, user.getPassword())) {
+            loginAttemptGuard.recordFailure(username);
             throw new BizException(ErrorCode.UNAUTHORIZED, "用户名或密码错误");
         }
+        loginAttemptGuard.clearFailures(username);
         String token = jwtService.generateToken(user.getId(), user.getUsername());
         return new AuthResult(user.getId(), user.getUsername(), token);
     }

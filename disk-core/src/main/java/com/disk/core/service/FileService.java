@@ -218,7 +218,7 @@ public class FileService {
         file.setName(newName);
         file.setUpdatedAt(LocalDateTime.now());
         fileMapper.updateById(file);
-        metadataCache.evict(fileId);
+        metadataCache.evictAfterCommit(fileId);
         return file;
     }
 
@@ -231,7 +231,7 @@ public class FileService {
             file.setFolderId(targetFolderId);
             file.setUpdatedAt(LocalDateTime.now());
             fileMapper.updateById(file);
-            metadataCache.evict(fileId);
+            metadataCache.evictAfterCommit(fileId);
         }
         return file;
     }

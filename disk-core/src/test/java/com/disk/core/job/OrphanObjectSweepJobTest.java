@@ -1,5 +1,6 @@
 package com.disk.core.job;
 
+import com.disk.common.concurrency.RedisDistributedLock;
 import com.disk.core.entity.PhysicalFileEntity;
 import com.disk.core.mapper.PhysicalFileMapper;
 import com.disk.core.outbox.OutboxEventWriter;
@@ -9,7 +10,6 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.data.redis.core.StringRedisTemplate;
 
 import java.util.List;
 
@@ -25,7 +25,7 @@ class OrphanObjectSweepJobTest {
     @Mock private ObjectStorageClient storageClient;
     @Mock private PhysicalFileMapper physicalFileMapper;
     @Mock private OutboxEventWriter outboxEventWriter;
-    @Mock private StringRedisTemplate redisTemplate;
+    @Mock private RedisDistributedLock distributedLock;
 
     @InjectMocks
     private OrphanObjectSweepJob sweepJob;

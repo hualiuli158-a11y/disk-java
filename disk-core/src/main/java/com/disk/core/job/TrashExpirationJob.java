@@ -1,22 +1,23 @@
 package com.disk.core.job;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.disk.common.concurrency.RedisDistributedLock;
 import com.disk.core.entity.TrashEntryEntity;
 import com.disk.core.mapper.TrashEntryMapper;
 import com.disk.core.service.TrashService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * 回收站过期自动清理任务：
- * 集群多实例部署时通过 Redis SET NX 抢占分布式锁，确保同一周期只有一个节点执行扫描。
+ * 集群多实例部署时通过 Redis 分布式锁（唯一 token + Lua 原子解锁）确保同一周期只有一个节点执行扫描。
  */
 @Slf4j
 @Component
@@ -28,11 +29,12 @@ public class TrashExpirationJob {
 
     private final TrashEntryMapper trashEntryMapper;
     private final TrashService trashService;
-    private final StringRedisTemplate redisTemplate;
+    private final RedisDistributedLock distributedLock;
 
     @Scheduled(cron = "${disk.jobs.trash-expire-cron:0 0/10 * * * ?}")
     public int sweepExpiredTrash() {
-        if (!tryAcquireClusterLock()) {
+        Optional<String> lockToken = distributedLock.tryLock(LOCK_KEY, LOCK_TTL);
+        if (lockToken.isEmpty()) {
             return 0;
         }
         try {
@@ -56,23 +58,7 @@ public class TrashExpirationJob {
             }
             return cleaned;
         } finally {
-            releaseClusterLock();
-        }
-    }
-
-    private boolean tryAcquireClusterLock() {
-        try {
-            return Boolean.TRUE.equals(redisTemplate.opsForValue().setIfAbsent(LOCK_KEY, "1", LOCK_TTL));
-        } catch (Exception e) {
-            log.warn("Redis lock unavailable for TrashExpirationJob, skipping round: {}", e.getMessage());
-            return false;
-        }
-    }
-
-    private void releaseClusterLock() {
-        try {
-            redisTemplate.delete(LOCK_KEY);
-        } catch (Exception ignored) {
+            distributedLock.unlock(LOCK_KEY, lockToken.get());
         }
     }
 }

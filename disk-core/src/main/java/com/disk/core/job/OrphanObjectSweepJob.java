@@ -1,6 +1,7 @@
 package com.disk.core.job;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.disk.common.concurrency.RedisDistributedLock;
 import com.disk.core.entity.PhysicalFileEntity;
 import com.disk.core.mapper.PhysicalFileMapper;
 import com.disk.core.outbox.OutboxEventWriter;
@@ -8,12 +9,12 @@ import com.disk.storage.ObjectStorageClient;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -36,20 +37,21 @@ public class OrphanObjectSweepJob {
     private final ObjectStorageClient storageClient;
     private final PhysicalFileMapper physicalFileMapper;
     private final OutboxEventWriter outboxEventWriter;
-    private final StringRedisTemplate redisTemplate;
+    private final RedisDistributedLock distributedLock;
 
     @Value("${disk.jobs.orphan-grace-minutes:10}")
     private long graceMinutes = 10;
 
     @Scheduled(cron = "${disk.jobs.orphan-sweep-cron:0 30 3 * * ?}")
     public int sweepOrphanObjects() {
-        if (!tryAcquireClusterLock()) {
+        Optional<String> lockToken = distributedLock.tryLock(LOCK_KEY, LOCK_TTL);
+        if (lockToken.isEmpty()) {
             return 0;
         }
         try {
             return sweepWithCutoff(System.currentTimeMillis() - Duration.ofMinutes(graceMinutes).toMillis());
         } finally {
-            releaseClusterLock();
+            distributedLock.unlock(LOCK_KEY, lockToken.get());
         }
     }
 
@@ -107,21 +109,5 @@ public class OrphanObjectSweepJob {
             log.info("Enqueued {} orphan storage objects for asynchronous cleanup", enqueuedOrphans);
         }
         return enqueuedOrphans;
-    }
-
-    private boolean tryAcquireClusterLock() {
-        try {
-            return Boolean.TRUE.equals(redisTemplate.opsForValue().setIfAbsent(LOCK_KEY, "1", LOCK_TTL));
-        } catch (Exception e) {
-            log.warn("Redis lock unavailable for OrphanObjectSweepJob, skipping round: {}", e.getMessage());
-            return false;
-        }
-    }
-
-    private void releaseClusterLock() {
-        try {
-            redisTemplate.delete(LOCK_KEY);
-        } catch (Exception ignored) {
-        }
     }
 }

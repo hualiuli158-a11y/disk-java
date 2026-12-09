@@ -20,6 +20,8 @@ import com.disk.core.outbox.OutboxEventWriter;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.LocalDateTime;
 import java.util.ArrayDeque;
@@ -80,7 +82,7 @@ public class TrashService {
         file.setDeletedAt(now);
         file.setUpdatedAt(now);
         fileMapper.updateById(file);
-        metadataCache.evict(fileId);
+        metadataCache.evictAfterCommit(fileId);
         return entry;
     }
 
@@ -115,7 +117,7 @@ public class TrashService {
                 file.setDeletedAt(now);
                 file.setUpdatedAt(now);
                 fileMapper.updateById(file);
-                metadataCache.evict(file.getId());
+                metadataCache.evictAfterCommit(file.getId());
             }
         }
         return entry;
@@ -142,7 +144,7 @@ public class TrashService {
             file.setDeletedAt(null);
             file.setUpdatedAt(now);
             fileMapper.updateById(file);
-            metadataCache.evict(file.getId());
+            metadataCache.evictAfterCommit(file.getId());
         } else if (RESOURCE_FOLDER.equals(entry.getResourceType())) {
             FolderEntity topFolder = folderMapper.selectOne(new LambdaQueryWrapper<FolderEntity>()
                     .eq(FolderEntity::getId, entry.getResourceId())
@@ -176,7 +178,7 @@ public class TrashService {
                 file.setDeletedAt(null);
                 file.setUpdatedAt(now);
                 fileMapper.updateById(file);
-                metadataCache.evict(file.getId());
+                metadataCache.evictAfterCommit(file.getId());
             }
         }
         trashEntryMapper.deleteById(trashId);
@@ -214,7 +216,7 @@ public class TrashService {
             fileVersionMapper.delete(new LambdaQueryWrapper<FileVersionEntity>()
                     .eq(FileVersionEntity::getFileId, file.getId()));
             fileMapper.deleteById(file.getId());
-            metadataCache.evict(file.getId());
+            metadataCache.evictAfterCommit(file.getId());
         }
 
         if (RESOURCE_FOLDER.equals(entry.getResourceType())) {
@@ -232,7 +234,7 @@ public class TrashService {
 
         if (reclaimedQuota > 0) {
             userMapper.decrementQuotaSafely(userId, reclaimedQuota);
-            quotaGuard.evict(userId);
+            runAfterCommit(() -> quotaGuard.evict(userId));
         }
 
         int enqueuedCleanups = 0;
@@ -330,6 +332,19 @@ public class TrashService {
                 .eq(FolderEntity::getDeletionKey, ""));
         if (count != null && count > 0) {
             throw new BizException(ErrorCode.CONFLICT, "目标目录下已存在同名文件夹: " + name);
+        }
+    }
+
+    private void runAfterCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
         }
     }
 }

@@ -3,6 +3,7 @@ package com.disk.core.service;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.disk.common.exception.BizException;
 import com.disk.common.exception.ErrorCode;
+import com.disk.core.cache.RootFolderCache;
 import com.disk.core.entity.FileEntity;
 import com.disk.core.entity.FolderEntity;
 import com.disk.core.mapper.FileMapper;
@@ -14,6 +15,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 @Service
 @RequiredArgsConstructor
@@ -21,18 +23,17 @@ public class FolderService {
 
     private final FolderMapper folderMapper;
     private final FileMapper fileMapper;
+    private final RootFolderCache rootFolderCache;
 
     public record FolderContents(FolderEntity folder, List<FolderEntity> folders, List<FileEntity> files) {}
 
     public FolderEntity getRootFolder(long userId) {
-        FolderEntity root = folderMapper.selectOne(new LambdaQueryWrapper<FolderEntity>()
-                .eq(FolderEntity::getUserId, userId)
-                .isNull(FolderEntity::getParentId)
-                .eq(FolderEntity::getDeletionKey, ""));
-        if (root == null) {
-            throw new BizException(ErrorCode.NOT_FOUND, "用户根目录不存在");
-        }
-        return root;
+        return rootFolderCache.getOrLoad(userId, () -> Optional.ofNullable(
+                folderMapper.selectOne(new LambdaQueryWrapper<FolderEntity>()
+                        .eq(FolderEntity::getUserId, userId)
+                        .isNull(FolderEntity::getParentId)
+                        .eq(FolderEntity::getDeletionKey, ""))
+        )).orElseThrow(() -> new BizException(ErrorCode.NOT_FOUND, "用户根目录不存在"));
     }
 
     public FolderEntity requireActiveFolder(long userId, long folderId) {
