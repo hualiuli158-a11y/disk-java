@@ -4,6 +4,7 @@ import com.disk.common.exception.BizException;
 import com.disk.common.exception.ErrorCode;
 import com.disk.core.cache.RootFolderCache;
 import com.disk.core.entity.FolderEntity;
+import com.disk.core.mapper.CatalogQueryMapper;
 import com.disk.core.mapper.FileMapper;
 import com.disk.core.mapper.FolderMapper;
 import com.disk.core.mapper.PhysicalFileMapper;
@@ -13,8 +14,13 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -26,6 +32,8 @@ class FolderServiceTest {
     private FileMapper fileMapper;
     @Mock
     private PhysicalFileMapper physicalFileMapper;
+    @Mock
+    private CatalogQueryMapper catalogQueryMapper;
     @Mock
     private RootFolderCache rootFolderCache;
 
@@ -47,6 +55,32 @@ class FolderServiceTest {
                 .isInstanceOf(BizException.class)
                 .extracting("errorCode")
                 .isEqualTo(ErrorCode.BAD_REQUEST);
+    }
+
+    @Test
+    void shouldUseSqlPaginationAndShortCircuitOutOfRangePages() {
+        long userId = 1L;
+        when(folderMapper.selectOne(any())).thenReturn(folder(1L, userId, null, "root"));
+        when(folderMapper.selectCount(any())).thenReturn(1L);
+        when(fileMapper.selectCount(any())).thenReturn(2L);
+
+        CatalogQueryMapper.CatalogRow row = new CatalogQueryMapper.CatalogRow();
+        row.setId(10L);
+        row.setType("folder");
+        row.setParentId(1L);
+        row.setName("docs");
+        when(catalogQueryMapper.selectFolderContentsPage(userId, 1L, "name", "asc", 2, 0L))
+                .thenReturn(List.of(row));
+
+        FolderService.FolderContentsPage page1 = folderService.listContentsPage(userId, 1L, 1, 2, "name", "asc");
+        assertThat(page1.total()).isEqualTo(3L);
+        assertThat(page1.totalPages()).isEqualTo(2L);
+        assertThat(page1.items()).hasSize(1);
+
+        // 超出总页数时应直接返回空页，不再下发 UNION ALL 查询
+        FolderService.FolderContentsPage page5 = folderService.listContentsPage(userId, 1L, 5, 2, "name", "asc");
+        assertThat(page5.items()).isEmpty();
+        verify(catalogQueryMapper, never()).selectFolderContentsPage(userId, 1L, "name", "asc", 2, 8L);
     }
 
     private FolderEntity folder(long id, long userId, Long parentId, String name) {

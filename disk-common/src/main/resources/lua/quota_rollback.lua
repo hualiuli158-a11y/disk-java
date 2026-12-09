@@ -10,5 +10,10 @@ local nextVal = tonumber(used) - tonumber(ARGV[1])
 if nextVal < 0 then
     nextVal = 0
 end
-redis.call('SET', KEYS[1], nextVal)
+local pttl = redis.call('PTTL', KEYS[1])
+if pttl and pttl > 0 then
+    redis.call('PSETEX', KEYS[1], pttl, nextVal)
+else
+    redis.call('SET', KEYS[1], nextVal)
+end
 return nextVal

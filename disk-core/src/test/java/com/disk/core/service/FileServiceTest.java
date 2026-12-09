@@ -57,20 +57,22 @@ class FileServiceTest {
     @Mock private TransactionTemplate transactionTemplate;
     @Mock private OutboxEventWriter outboxEventWriter;
 
+    private SimpleMeterRegistry meterRegistry;
     private FileService fileService;
 
     @BeforeEach
     void setUp() {
         DiskProperties props = new DiskProperties();
+        meterRegistry = new SimpleMeterRegistry();
         fileService = new FileService(
                 fileMapper, physicalFileMapper, fileVersionMapper, userMapper,
                 folderService, storageClient, concurrencyGuard, quotaGuard,
                 metadataCache, transactionTemplate, outboxEventWriter,
-                new DiskMetrics(new SimpleMeterRegistry()), props
+                new DiskMetrics(meterRegistry), props
         );
 
         // 让 TransactionTemplate 直接执行回调
-        when(transactionTemplate.execute(any())).thenAnswer(inv -> {
+        org.mockito.Mockito.lenient().when(transactionTemplate.execute(any())).thenAnswer(inv -> {
             TransactionCallback<?> cb = inv.getArgument(0);
             return cb.doInTransaction(mock(TransactionStatus.class));
         });
@@ -145,5 +147,35 @@ class FileServiceTest {
         verify(storageClient).delete(anyString());
         verify(quotaGuard).rollback(userId, content.length, true);
         verify(concurrencyGuard).release(userId, true);
+    }
+
+    @Test
+    void shouldRecordInstantUploadMetricsOnPureHashHit() {
+        long userId = 1L;
+        long folderId = 10L;
+        String sha = "a".repeat(64);
+
+        PhysicalFileEntity existing = new PhysicalFileEntity();
+        existing.setId(88L);
+        existing.setSha256(sha);
+        existing.setSize(256L);
+        existing.setStorageKey("blobs/aa/instant");
+
+        when(folderService.requireActiveFolder(userId, folderId)).thenReturn(new FolderEntity());
+        when(fileMapper.selectCount(any())).thenReturn(0L);
+        when(physicalFileMapper.selectOne(any())).thenReturn(existing);
+        when(userMapper.incrementQuotaIfEnough(userId, 256L)).thenReturn(1);
+        doAnswer(inv -> {
+            FileEntity fe = inv.getArgument(0);
+            fe.setId(601L);
+            return 1;
+        }).when(fileMapper).insert(any(FileEntity.class));
+
+        var res = fileService.tryInstantUpload(userId, folderId, "instant.txt", sha);
+
+        assertThat(res).isPresent();
+        assertThat(res.get().instantUpload()).isTrue();
+        double count = meterRegistry.counter("disk_upload_total", "result", "success", "instant", "true").count();
+        assertThat(count).isEqualTo(1.0);
     }
 }

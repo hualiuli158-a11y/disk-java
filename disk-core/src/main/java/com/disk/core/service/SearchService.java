@@ -1,31 +1,19 @@
 package com.disk.core.service;
 
-import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.disk.common.exception.BizException;
 import com.disk.common.exception.ErrorCode;
-import com.disk.core.entity.FileEntity;
-import com.disk.core.entity.FolderEntity;
-import com.disk.core.entity.PhysicalFileEntity;
-import com.disk.core.mapper.FileMapper;
-import com.disk.core.mapper.FolderMapper;
-import com.disk.core.mapper.PhysicalFileMapper;
+import com.disk.core.mapper.CatalogQueryMapper;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
-import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
-import java.util.function.Function;
-import java.util.stream.Collectors;
 
 /**
  * 全局搜索服务：按名称模糊搜索当前用户的活跃文件和非根目录，
- * 支持类型筛选（all / folder / file）、排序（name / size / created_at / updated_at）与分页。
+ * 支持类型筛选（all / folder / file）、排序（name / size / created_at / updated_at）与数据库层分页。
  */
 @Service
 @RequiredArgsConstructor
@@ -33,10 +21,9 @@ public class SearchService {
 
     public static final int DEFAULT_PAGE_SIZE = 50;
     public static final int MAX_PAGE_SIZE = 100;
+    public static final int MAX_QUERY_LENGTH = 128;
 
-    private final FolderMapper folderMapper;
-    private final FileMapper fileMapper;
-    private final PhysicalFileMapper physicalFileMapper;
+    private final CatalogQueryMapper catalogQueryMapper;
 
     public record SearchItem(
             long id,
@@ -74,6 +61,9 @@ public class SearchService {
             throw new BizException(ErrorCode.BAD_REQUEST, "搜索关键字不能为空");
         }
         String query = rawQuery.trim();
+        if (query.length() > MAX_QUERY_LENGTH) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "搜索关键字长度不能超过 " + MAX_QUERY_LENGTH + " 个字符");
+        }
         if (page < 1) {
             throw new BizException(ErrorCode.BAD_REQUEST, "页码必须大于等于 1");
         }
@@ -85,75 +75,52 @@ public class SearchService {
         String type = normalizeType(rawType);
         String sort = normalizeSort(rawSort);
         String order = normalizeOrder(rawOrder);
+        String likePattern = toSafeLikeContainsPattern(query);
 
-        List<SearchItem> matched = new ArrayList<>();
+        long folderTotal = ("all".equals(type) || "folder".equals(type))
+                ? catalogQueryMapper.countSearchFolders(userId, likePattern)
+                : 0L;
+        long fileTotal = ("all".equals(type) || "file".equals(type))
+                ? catalogQueryMapper.countSearchFiles(userId, likePattern)
+                : 0L;
 
-        if ("all".equals(type) || "folder".equals(type)) {
-            List<FolderEntity> folders = folderMapper.selectList(
-                    new LambdaQueryWrapper<FolderEntity>()
-                            .eq(FolderEntity::getUserId, userId)
-                            .isNotNull(FolderEntity::getParentId)
-                            .eq(FolderEntity::getDeletionKey, "")
-                            .like(FolderEntity::getName, query)
-            );
-            for (FolderEntity folder : folders) {
-                matched.add(new SearchItem(
-                        folder.getId(),
-                        "folder",
-                        folder.getParentId(),
-                        folder.getName(),
-                        null,
-                        null,
-                        folder.getCreatedAt(),
-                        folder.getUpdatedAt()
-                ));
-            }
-        }
-
-        if ("all".equals(type) || "file".equals(type)) {
-            List<FileEntity> files = fileMapper.selectList(
-                    new LambdaQueryWrapper<FileEntity>()
-                            .eq(FileEntity::getUserId, userId)
-                            .eq(FileEntity::getDeletionKey, "")
-                            .like(FileEntity::getName, query)
-            );
-            if (!files.isEmpty()) {
-                Set<Long> physicalIds = files.stream()
-                        .map(FileEntity::getPhysicalFileId)
-                        .collect(Collectors.toSet());
-                Map<Long, PhysicalFileEntity> physicalMap = physicalFileMapper.selectBatchIds(physicalIds).stream()
-                        .collect(Collectors.toMap(PhysicalFileEntity::getId, Function.identity()));
-
-                for (FileEntity file : files) {
-                    PhysicalFileEntity physical = physicalMap.get(file.getPhysicalFileId());
-                    matched.add(new SearchItem(
-                            file.getId(),
-                            "file",
-                            file.getFolderId(),
-                            file.getName(),
-                            physical != null ? physical.getSize() : 0L,
-                            physical != null ? physical.getSha256() : "",
-                            file.getCreatedAt(),
-                            file.getUpdatedAt()
-                    ));
-                }
-            }
-        }
-
-        matched.sort(buildComparator(sort, order));
-
-        long total = matched.size();
+        long total = folderTotal + fileTotal;
         long totalPages = total == 0 ? 0 : (total + normalizedPageSize - 1) / normalizedPageSize;
-        int fromIndex = (page - 1) * normalizedPageSize;
-        List<SearchItem> pageItems;
-        if (fromIndex >= matched.size()) {
-            pageItems = List.of();
-        } else {
-            int toIndex = Math.min(fromIndex + normalizedPageSize, matched.size());
-            pageItems = matched.subList(fromIndex, toIndex);
+        long offset = (long) (page - 1) * normalizedPageSize;
+
+        if (total == 0 || offset >= total) {
+            return new SearchResult(List.of(), page, normalizedPageSize, total, totalPages, query, type, sort, order);
         }
+
+        List<CatalogQueryMapper.CatalogRow> rows = catalogQueryMapper.selectSearchPage(
+                userId, likePattern, type, sort, order, normalizedPageSize, offset
+        );
+        List<SearchItem> pageItems = rows.stream()
+                .map(r -> new SearchItem(
+                        r.getId(),
+                        r.getType(),
+                        r.getParentId(),
+                        r.getName(),
+                        r.getSize(),
+                        r.getSha256(),
+                        r.getCreatedAt(),
+                        r.getUpdatedAt()
+                ))
+                .toList();
 
         return new SearchResult(pageItems, page, normalizedPageSize, total, totalPages, query, type, sort, order);
+    }
+
+    /**
+     * 将用户输入安全转义为 SQL LIKE '%...%' 模式（配合 ESCAPE '/' 使用），
+     * 防止 '%' 或 '_' 通配符注入导致全表匹配。
+     */
+    public static String toSafeLikeContainsPattern(String keyword) {
+        String escaped = keyword
+                .replace("/", "//")
+                .replace("%", "/%")
+                .replace("_", "/_");
+        return "%" + escaped + "%";
     }
 
     private String normalizeType(String rawType) {
@@ -187,20 +154,5 @@ public class SearchService {
             throw new BizException(ErrorCode.BAD_REQUEST, "不支持的排序方向: " + rawOrder);
         }
         return o;
-    }
-
-    private Comparator<SearchItem> buildComparator(String sort, String order) {
-        Comparator<SearchItem> primary = switch (sort) {
-            case "name" -> Comparator.comparing(SearchItem::name, String.CASE_INSENSITIVE_ORDER);
-            case "size" -> Comparator.comparingLong(item -> item.size() != null ? item.size() : -1L);
-            case "created_at" -> Comparator.comparing(SearchItem::createdAt,
-                    Comparator.nullsFirst(Comparator.naturalOrder()));
-            default -> Comparator.comparing(SearchItem::updatedAt,
-                    Comparator.nullsFirst(Comparator.naturalOrder()));
-        };
-        if ("desc".equals(order)) {
-            primary = primary.reversed();
-        }
-        return primary.thenComparingLong(SearchItem::id);
     }
 }

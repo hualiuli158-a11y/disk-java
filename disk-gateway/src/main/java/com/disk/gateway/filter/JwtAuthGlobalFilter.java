@@ -42,15 +42,19 @@ public class JwtAuthGlobalFilter implements GlobalFilter, Ordered {
         ServerHttpRequest request = exchange.getRequest();
         String path = request.getURI().getPath();
 
-        String requestId = request.getHeaders().getFirst(HEADER_REQUEST_ID);
-        if (requestId == null || requestId.isBlank()) {
-            requestId = UUID.randomUUID().toString().replace("-", "");
-        }
+        String incomingReqId = request.getHeaders().getFirst(HEADER_REQUEST_ID);
+        final String requestId = (incomingReqId == null || incomingReqId.isBlank())
+                ? UUID.randomUUID().toString().replace("-", "")
+                : incomingReqId;
 
-        // 放行 CORS 预检、登录注册与健康探活路径
+        // 放行 CORS 预检、登录注册与健康探活路径（同时剥离外部伪造的内部身份头，防止伪造 X-User-Id 干扰限流或下游）
         if (request.getMethod() == HttpMethod.OPTIONS || !path.startsWith("/api/")) {
             ServerHttpRequest mutated = request.mutate()
-                    .header(HEADER_REQUEST_ID, requestId)
+                    .headers(headers -> {
+                        headers.remove(HEADER_USER_ID);
+                        headers.remove(HEADER_USERNAME);
+                        headers.set(HEADER_REQUEST_ID, requestId);
+                    })
                     .build();
             exchange.getResponse().getHeaders().set(HEADER_REQUEST_ID, requestId);
             return chain.filter(exchange.mutate().request(mutated).build());
@@ -70,9 +74,11 @@ public class JwtAuthGlobalFilter implements GlobalFilter, Ordered {
         }
 
         ServerHttpRequest mutated = request.mutate()
-                .header(HEADER_REQUEST_ID, requestId)
-                .header(HEADER_USER_ID, String.valueOf(principal.userId()))
-                .header(HEADER_USERNAME, principal.username())
+                .headers(headers -> {
+                    headers.set(HEADER_REQUEST_ID, requestId);
+                    headers.set(HEADER_USER_ID, String.valueOf(principal.userId()));
+                    headers.set(HEADER_USERNAME, principal.username());
+                })
                 .build();
         exchange.getResponse().getHeaders().set(HEADER_REQUEST_ID, requestId);
         return chain.filter(exchange.mutate().request(mutated).build());
@@ -83,10 +89,38 @@ public class JwtAuthGlobalFilter implements GlobalFilter, Ordered {
         response.setStatusCode(HttpStatus.UNAUTHORIZED);
         response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
         response.getHeaders().set(HEADER_REQUEST_ID, requestId);
-        byte[] body = ("{\"code\":\"UNAUTHORIZED\",\"msg\":\"" + message + "\",\"error\":\"" + message + "\"}")
+        String escaped = escapeJsonString(message);
+        byte[] body = ("{\"code\":\"UNAUTHORIZED\",\"msg\":\"" + escaped + "\",\"error\":\"" + escaped + "\"}")
                 .getBytes(StandardCharsets.UTF_8);
         DataBuffer buffer = response.bufferFactory().wrap(body);
         return response.writeWith(Mono.just(buffer));
+    }
+
+    static String escapeJsonString(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(raw.length() + 8);
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            switch (c) {
+                case '"' -> sb.append("\\\"");
+                case '\\' -> sb.append("\\\\");
+                case '\b' -> sb.append("\\b");
+                case '\f' -> sb.append("\\f");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> {
+                    if (c < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+                }
+            }
+        }
+        return sb.toString();
     }
 
     @Override

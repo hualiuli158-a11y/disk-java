@@ -194,4 +194,83 @@ class FileVersionServiceTest {
         verify(metadataCache).evict(fileId);
         verify(quotaGuard).evict(userId);
     }
+
+    @Test
+    void shouldCleanupUnreferencedOldPhysicalFileWhenUpdatingWithoutCreatingVersion() throws Exception {
+        long userId = 1L;
+        long fileId = 10L;
+        String oldSha = "2".repeat(64);
+        byte[] newBytes = "second-draft".getBytes(StandardCharsets.UTF_8);
+
+        FileEntity file = new FileEntity();
+        file.setId(fileId);
+        file.setUserId(userId);
+        file.setName("draft.md");
+        file.setPhysicalFileId(150L);
+        file.setDeletionKey("");
+
+        PhysicalFileEntity transientOld = new PhysicalFileEntity();
+        transientOld.setId(150L);
+        transientOld.setSha256(oldSha);
+        transientOld.setSize(8L);
+        transientOld.setStorageKey("blobs/22/transient-old");
+
+        when(fileMapper.selectOne(any())).thenReturn(file);
+        when(physicalFileMapper.selectById(150L)).thenReturn(transientOld);
+        when(physicalFileMapper.selectOne(any())).thenReturn(null);
+        when(storageClient.put(anyString(), any())).thenReturn((long) newBytes.length);
+        when(userMapper.incrementQuotaIfEnough(userId, newBytes.length - 8L)).thenReturn(1);
+        doAnswer(inv -> {
+            PhysicalFileEntity p = inv.getArgument(0);
+            p.setId(250L);
+            return 1;
+        }).when(physicalFileMapper).insert(any(PhysicalFileEntity.class));
+        when(fileMapper.selectCount(any())).thenReturn(0L);
+        when(fileVersionMapper.selectCount(any())).thenReturn(0L);
+
+        service.updateFileContent(userId, fileId, oldSha, newBytes, false);
+
+        verify(physicalFileMapper).deleteById(150L);
+        verify(outboxEventWriter).enqueueStorageDelete(eq("blobs/22/transient-old"), eq("content_update_unreferenced:10"));
+    }
+
+    @Test
+    void shouldRetainOldPhysicalFileWhenStillReferencedByHistoricalVersion() throws Exception {
+        long userId = 1L;
+        long fileId = 10L;
+        String oldSha = "3".repeat(64);
+        byte[] newBytes = "third-draft".getBytes(StandardCharsets.UTF_8);
+
+        FileEntity file = new FileEntity();
+        file.setId(fileId);
+        file.setUserId(userId);
+        file.setName("draft.md");
+        file.setPhysicalFileId(160L);
+        file.setDeletionKey("");
+
+        PhysicalFileEntity snapshotOld = new PhysicalFileEntity();
+        snapshotOld.setId(160L);
+        snapshotOld.setSha256(oldSha);
+        snapshotOld.setSize(8L);
+        snapshotOld.setStorageKey("blobs/33/snapshot-old");
+
+        when(fileMapper.selectOne(any())).thenReturn(file);
+        when(physicalFileMapper.selectById(160L)).thenReturn(snapshotOld);
+        when(physicalFileMapper.selectOne(any())).thenReturn(null);
+        when(storageClient.put(anyString(), any())).thenReturn((long) newBytes.length);
+        when(userMapper.incrementQuotaIfEnough(userId, newBytes.length - 8L)).thenReturn(1);
+        doAnswer(inv -> {
+            PhysicalFileEntity p = inv.getArgument(0);
+            p.setId(260L);
+            return 1;
+        }).when(physicalFileMapper).insert(any(PhysicalFileEntity.class));
+        when(fileMapper.selectCount(any())).thenReturn(0L);
+        when(fileVersionMapper.selectCount(any())).thenReturn(1L);
+
+        service.updateFileContent(userId, fileId, oldSha, newBytes, false);
+
+        org.mockito.Mockito.verify(physicalFileMapper, org.mockito.Mockito.never()).deleteById(160L);
+        org.mockito.Mockito.verify(outboxEventWriter, org.mockito.Mockito.never())
+                .enqueueStorageDelete(eq("blobs/33/snapshot-old"), anyString());
+    }
 }

@@ -184,10 +184,20 @@ public class FileService {
             return Optional.empty();
         }
 
-        FileEntity created = transactionTemplate.execute(status ->
-                commitFileMetadata(userId, folderId, fileName, physical.getSha256(), physical.getSize(), physical.getStorageKey())
-        );
+        FileEntity created;
+        try {
+            created = transactionTemplate.execute(status ->
+                    commitFileMetadata(userId, folderId, fileName, physical.getSha256(), physical.getSize(), physical.getStorageKey())
+            );
+            if (created == null) {
+                throw new BizException(ErrorCode.INTERNAL_ERROR, "文件元数据提交失败");
+            }
+        } catch (RuntimeException ex) {
+            diskMetrics.recordUpload(false, true);
+            throw ex;
+        }
         quotaGuard.evict(userId);
+        diskMetrics.recordUpload(true, true);
         return Optional.of(new UploadResult(created.getId(), folderId, fileName, physical.getSize(), physical.getSha256(), true));
     }
 

@@ -28,6 +28,7 @@ import java.util.List;
 public class OutboxRelayScheduler {
 
     private static final int MAX_RETRY_COUNT = 8;
+    private static final long CLAIM_LEASE_SECONDS = 60L;
 
     private final OutboxEventMapper outboxEventMapper;
     private final RabbitTemplate rabbitTemplate;
@@ -44,8 +45,14 @@ public class OutboxRelayScheduler {
                         .last("LIMIT 100")
         );
 
+        LocalDateTime leaseUntil = now.plusSeconds(CLAIM_LEASE_SECONDS);
         int sentCount = 0;
         for (OutboxEventEntity event : pending) {
+            // 多实例部署下通过数据库原子条件更新抢占租约，抢占失败说明已被其他节点领走
+            int claimed = outboxEventMapper.claimForDispatch(event.getId(), now, leaseUntil);
+            if (claimed == 0) {
+                continue;
+            }
             try {
                 dispatchEvent(event);
                 event.setStatus(OutboxEventEntity.STATUS_SENT);

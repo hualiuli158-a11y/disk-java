@@ -323,8 +323,24 @@ public class FileVersionService {
             fileVersionMapper.insert(version);
         }
 
+        // 5. 若物理对象发生变更，检查旧物理块是否已无任何逻辑文件或历史版本引用，归零则同事务回收并异步删物理块
+        if (!oldPhysical.getId().equals(targetPhysical.getId())) {
+            cleanupPhysicalIfUnreferenced(oldPhysical, "content_update_unreferenced:" + fileId);
+        }
+
         return new UpdateContentResult(file.getId(), file.getName(), targetPhysical.getSize(),
                 targetPhysical.getSha256(), now);
+    }
+
+    private void cleanupPhysicalIfUnreferenced(PhysicalFileEntity candidate, String reason) {
+        Long fileRefs = fileMapper.selectCount(new LambdaQueryWrapper<FileEntity>()
+                .eq(FileEntity::getPhysicalFileId, candidate.getId()));
+        Long versionRefs = fileVersionMapper.selectCount(new LambdaQueryWrapper<FileVersionEntity>()
+                .eq(FileVersionEntity::getPhysicalFileId, candidate.getId()));
+        if ((fileRefs == null || fileRefs == 0L) && (versionRefs == null || versionRefs == 0L)) {
+            physicalFileMapper.deleteById(candidate.getId());
+            outboxEventWriter.enqueueStorageDelete(candidate.getStorageKey(), reason);
+        }
     }
 
     private FileEntity requireActiveFile(long userId, long fileId) {

@@ -25,9 +25,12 @@ class JwtAuthGlobalFilterTest {
     private final JwtAuthGlobalFilter filter = new JwtAuthGlobalFilter(jwtService);
 
     @Test
-    void shouldAllowLoginWithoutTokenAndInjectRequestId() {
+    void shouldAllowLoginWithoutTokenInjectRequestIdAndStripForgedIdentityHeaders() {
         MockServerWebExchange exchange = MockServerWebExchange.from(
-                MockServerHttpRequest.post("/login").build());
+                MockServerHttpRequest.post("/login")
+                        .header(JwtAuthGlobalFilter.HEADER_USER_ID, "999")
+                        .header(JwtAuthGlobalFilter.HEADER_USERNAME, "admin")
+                        .build());
         AtomicReference<ServerWebExchange> forwarded = new AtomicReference<>();
         GatewayFilterChain chain = ex -> {
             forwarded.set(ex);
@@ -37,8 +40,10 @@ class JwtAuthGlobalFilterTest {
         filter.filter(exchange, chain).block();
 
         assertThat(forwarded.get()).isNotNull();
-        assertThat(forwarded.get().getRequest().getHeaders().getFirst(JwtAuthGlobalFilter.HEADER_REQUEST_ID))
-                .isNotBlank();
+        HttpHeaders headers = forwarded.get().getRequest().getHeaders();
+        assertThat(headers.getFirst(JwtAuthGlobalFilter.HEADER_REQUEST_ID)).isNotBlank();
+        assertThat(headers.getFirst(JwtAuthGlobalFilter.HEADER_USER_ID)).isNull();
+        assertThat(headers.getFirst(JwtAuthGlobalFilter.HEADER_USERNAME)).isNull();
     }
 
     @Test
@@ -53,11 +58,12 @@ class JwtAuthGlobalFilterTest {
     }
 
     @Test
-    void shouldForwardPrincipalHeadersForValidJwt() {
+    void shouldForwardPrincipalHeadersForValidJwtOverwritingAnyForgedHeaders() {
         String token = jwtService.generateToken(77L, "bob");
         MockServerWebExchange exchange = MockServerWebExchange.from(
                 MockServerHttpRequest.get("/api/quota")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                        .header(JwtAuthGlobalFilter.HEADER_USER_ID, "1")
                         .build());
         AtomicReference<ServerWebExchange> forwarded = new AtomicReference<>();
         GatewayFilterChain chain = ex -> {
@@ -69,8 +75,14 @@ class JwtAuthGlobalFilterTest {
 
         assertThat(forwarded.get()).isNotNull();
         HttpHeaders headers = forwarded.get().getRequest().getHeaders();
-        assertThat(headers.getFirst(JwtAuthGlobalFilter.HEADER_USER_ID)).isEqualTo("77");
-        assertThat(headers.getFirst(JwtAuthGlobalFilter.HEADER_USERNAME)).isEqualTo("bob");
+        assertThat(headers.get(JwtAuthGlobalFilter.HEADER_USER_ID)).containsExactly("77");
+        assertThat(headers.get(JwtAuthGlobalFilter.HEADER_USERNAME)).containsExactly("bob");
         assertThat(headers.getFirst(JwtAuthGlobalFilter.HEADER_REQUEST_ID)).isNotBlank();
+    }
+
+    @Test
+    void shouldEscapeSpecialCharactersInJsonErrorString() {
+        String escaped = JwtAuthGlobalFilter.escapeJsonString("bad \"token\"\nline\\2");
+        assertThat(escaped).isEqualTo("bad \\\"token\\\"\\nline\\\\2");
     }
 }

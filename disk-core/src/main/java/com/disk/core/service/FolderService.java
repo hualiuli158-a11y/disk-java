@@ -7,6 +7,7 @@ import com.disk.core.cache.RootFolderCache;
 import com.disk.core.entity.FileEntity;
 import com.disk.core.entity.FolderEntity;
 import com.disk.core.entity.PhysicalFileEntity;
+import com.disk.core.mapper.CatalogQueryMapper;
 import com.disk.core.mapper.FileMapper;
 import com.disk.core.mapper.FolderMapper;
 import com.disk.core.mapper.PhysicalFileMapper;
@@ -18,7 +19,6 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -34,6 +34,7 @@ public class FolderService {
     private final FolderMapper folderMapper;
     private final FileMapper fileMapper;
     private final PhysicalFileMapper physicalFileMapper;
+    private final CatalogQueryMapper catalogQueryMapper;
     private final RootFolderCache rootFolderCache;
 
     public record FolderContents(FolderEntity folder, List<FolderEntity> folders, List<FileEntity> files) {}
@@ -130,67 +131,52 @@ public class FolderService {
         requireActiveFolder(userId, folderId);
         int safePage = Math.max(1, page);
         int safePageSize = Math.min(Math.max(1, pageSize), 100);
-        String sort = (rawSort == null || rawSort.isBlank()) ? "name" : rawSort.trim().toLowerCase();
-        String order = (rawOrder == null || rawOrder.isBlank()) ? "asc" : rawOrder.trim().toLowerCase();
+        String sort = normalizeSort(rawSort);
+        String order = "desc".equalsIgnoreCase(rawOrder == null ? "" : rawOrder.trim()) ? "desc" : "asc";
 
-        List<FolderEntity> childFolders = folderMapper.selectList(new LambdaQueryWrapper<FolderEntity>()
+        Long folderCount = folderMapper.selectCount(new LambdaQueryWrapper<FolderEntity>()
                 .eq(FolderEntity::getUserId, userId)
                 .eq(FolderEntity::getParentId, folderId)
                 .eq(FolderEntity::getDeletionKey, ""));
-        List<FileEntity> childFiles = fileMapper.selectList(new LambdaQueryWrapper<FileEntity>()
+        Long fileCount = fileMapper.selectCount(new LambdaQueryWrapper<FileEntity>()
                 .eq(FileEntity::getUserId, userId)
                 .eq(FileEntity::getFolderId, folderId)
                 .eq(FileEntity::getDeletionKey, ""));
 
-        List<ContentItem> allItems = new ArrayList<>(childFolders.size() + childFiles.size());
-        for (FolderEntity f : childFolders) {
-            allItems.add(new ContentItem(
-                    f.getId(), "folder", f.getParentId(), f.getName(),
-                    null, null, f.getCreatedAt(), f.getUpdatedAt()
-            ));
-        }
-        if (!childFiles.isEmpty()) {
-            Set<Long> physicalIds = childFiles.stream()
-                    .map(FileEntity::getPhysicalFileId)
-                    .collect(Collectors.toSet());
-            Map<Long, PhysicalFileEntity> physicalMap = physicalFileMapper.selectBatchIds(physicalIds).stream()
-                    .collect(Collectors.toMap(PhysicalFileEntity::getId, Function.identity()));
-            for (FileEntity file : childFiles) {
-                PhysicalFileEntity physical = physicalMap.get(file.getPhysicalFileId());
-                allItems.add(new ContentItem(
-                        file.getId(), "file", file.getFolderId(), file.getName(),
-                        physical != null ? physical.getSize() : 0L,
-                        physical != null ? physical.getSha256() : "",
-                        file.getCreatedAt(), file.getUpdatedAt()
-                ));
-            }
-        }
-
-        // 目录始终排在文件前面（与 Go 原版体验一致），同类型内按指定字段排序
-        Comparator<ContentItem> primary = switch (sort) {
-            case "size" -> Comparator.comparingLong(item -> item.size() != null ? item.size() : -1L);
-            case "created_at" -> Comparator.comparing(ContentItem::createdAt,
-                    Comparator.nullsFirst(Comparator.naturalOrder()));
-            case "updated_at" -> Comparator.comparing(ContentItem::updatedAt,
-                    Comparator.nullsFirst(Comparator.naturalOrder()));
-            default -> Comparator.comparing(ContentItem::name, String.CASE_INSENSITIVE_ORDER);
-        };
-        if ("desc".equals(order)) {
-            primary = primary.reversed();
-        }
-        Comparator<ContentItem> comparator = Comparator
-                .comparingInt((ContentItem item) -> "folder".equals(item.type()) ? 0 : 1)
-                .thenComparing(primary)
-                .thenComparingLong(ContentItem::id);
-        allItems.sort(comparator);
-
-        long total = allItems.size();
+        long total = (folderCount != null ? folderCount : 0L) + (fileCount != null ? fileCount : 0L);
         long totalPages = total == 0 ? 0 : (total + safePageSize - 1) / safePageSize;
-        int from = (safePage - 1) * safePageSize;
-        List<ContentItem> pageItems = from >= allItems.size()
-                ? List.of()
-                : allItems.subList(from, Math.min(from + safePageSize, allItems.size()));
+        long offset = (long) (safePage - 1) * safePageSize;
+        if (total == 0 || offset >= total) {
+            return new FolderContentsPage(List.of(), safePage, safePageSize, total, totalPages);
+        }
+
+        List<CatalogQueryMapper.CatalogRow> rows = catalogQueryMapper.selectFolderContentsPage(
+                userId, folderId, sort, order, safePageSize, offset
+        );
+        List<ContentItem> pageItems = rows.stream()
+                .map(r -> new ContentItem(
+                        r.getId(),
+                        r.getType(),
+                        r.getParentId(),
+                        r.getName(),
+                        r.getSize(),
+                        r.getSha256(),
+                        r.getCreatedAt(),
+                        r.getUpdatedAt()
+                ))
+                .toList();
         return new FolderContentsPage(pageItems, safePage, safePageSize, total, totalPages);
+    }
+
+    private String normalizeSort(String rawSort) {
+        if (rawSort == null || rawSort.isBlank()) {
+            return "name";
+        }
+        String s = rawSort.trim().toLowerCase();
+        return switch (s) {
+            case "size", "created_at", "updated_at" -> s;
+            default -> "name";
+        };
     }
 
     public FolderFilesResult listFiles(long userId, long folderId) {
