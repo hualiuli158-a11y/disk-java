@@ -312,8 +312,8 @@ public class FileVersionService {
         file.setUpdatedAt(now);
         fileMapper.updateById(file);
 
-        // 4. 若请求要求保存版本或执行回滚，则追加历史版本记录
-        if (createVersion) {
+        // 4. 若请求要求保存版本或执行回滚，则追加历史版本记录（若为普通编辑且最新快照已指向同一物理块，则幂等跳过防冗余）
+        if (createVersion && shouldAppendVersionRecord(file.getId(), targetPhysical.getId(), versionSource)) {
             FileVersionEntity version = new FileVersionEntity();
             version.setFileId(file.getId());
             version.setPhysicalFileId(targetPhysical.getId());
@@ -330,6 +330,17 @@ public class FileVersionService {
 
         return new UpdateContentResult(file.getId(), file.getName(), targetPhysical.getSize(),
                 targetPhysical.getSha256(), now);
+    }
+
+    private boolean shouldAppendVersionRecord(long fileId, long targetPhysicalId, String versionSource) {
+        if (!"edit".equals(versionSource)) {
+            return true;
+        }
+        FileVersionEntity latest = fileVersionMapper.selectOne(new LambdaQueryWrapper<FileVersionEntity>()
+                .eq(FileVersionEntity::getFileId, fileId)
+                .orderByDesc(FileVersionEntity::getId)
+                .last("LIMIT 1"));
+        return latest == null || !latest.getPhysicalFileId().equals(targetPhysicalId);
     }
 
     private void cleanupPhysicalIfUnreferenced(PhysicalFileEntity candidate, String reason) {

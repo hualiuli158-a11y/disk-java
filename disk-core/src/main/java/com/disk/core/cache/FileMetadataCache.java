@@ -1,5 +1,7 @@
 package com.disk.core.cache;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
@@ -10,6 +12,7 @@ import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Duration;
+import java.time.LocalDateTime;
 import java.util.Optional;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Supplier;
@@ -25,14 +28,21 @@ import java.util.function.Supplier;
 @Component
 public class FileMetadataCache {
 
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public record FileDownloadMeta(
             long fileId,
             long userId,
             String name,
             String storageKey,
             String sha256,
-            long size
-    ) {}
+            long size,
+            @JsonInclude(JsonInclude.Include.NON_NULL)
+            LocalDateTime updatedAt
+    ) {
+        public FileDownloadMeta(long fileId, long userId, String name, String storageKey, String sha256, long size) {
+            this(fileId, userId, name, storageKey, sha256, size, null);
+        }
+    }
 
     public static final String EVICT_CHANNEL = "disk:cache:file:meta:evict";
 

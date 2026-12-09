@@ -29,7 +29,13 @@ public class GlobalExceptionHandler {
     public ResponseEntity<Map<String, Object>> handleValidationException(MethodArgumentNotValidException ex) {
         String message = ex.getBindingResult().getFieldErrors().stream()
                 .findFirst()
-                .map(err -> err.getField() + ": " + err.getDefaultMessage())
+                .map(err -> {
+                    String def = err.getDefaultMessage();
+                    if (def != null && def.chars().anyMatch(ch -> ch > 127)) {
+                        return def;
+                    }
+                    return err.getField() + ": " + def;
+                })
                 .orElse("请求参数校验失败");
         return ResponseEntity.badRequest()
                 .body(Map.of(

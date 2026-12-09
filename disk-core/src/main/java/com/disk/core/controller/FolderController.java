@@ -44,6 +44,13 @@ public class FolderController {
             @NotNull @JsonProperty("parent_id") @JsonAlias({"targetParentId", "target_parent_id"}) Long targetParentId
     ) {}
 
+    @Operation(summary = "批量解析指定目录列表的展示路径")
+    @GetMapping("/paths")
+    public Map<String, Map<String, String>> resolveFolderPaths(
+            @RequestParam(value = "ids", required = false) List<Long> ids) {
+        return Map.of("paths", folderService.resolveFolderPaths(UserContext.requireUserId(), ids));
+    }
+
     @Operation(summary = "查询根目录及一级子目录")
     @GetMapping("/root/children")
     public Map<String, Object> listRootChildren() {

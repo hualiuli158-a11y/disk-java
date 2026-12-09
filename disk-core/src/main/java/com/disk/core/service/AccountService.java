@@ -32,6 +32,15 @@ public class AccountService {
 
     @Transactional(rollbackFor = Exception.class)
     public AuthResult register(String username, String rawPassword) {
+        if (username == null || username.trim().length() < 2 || username.trim().length() > 64) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "用户名长度需在 2 到 64 个字符之间");
+        }
+        if (rawPassword == null || rawPassword.trim().isEmpty()) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "密码不能只包含空白字符");
+        }
+        if (rawPassword.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 72) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "密码长度不能超过 72 字节");
+        }
         Long existing = userMapper.selectCount(new LambdaQueryWrapper<UserEntity>()
                 .eq(UserEntity::getUsername, username));
         if (existing != null && existing > 0) {

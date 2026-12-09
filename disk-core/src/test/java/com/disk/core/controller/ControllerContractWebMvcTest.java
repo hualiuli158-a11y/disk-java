@@ -8,6 +8,7 @@ import com.disk.core.service.FileVersionService;
 import com.disk.core.service.FolderService;
 import com.disk.core.service.SearchService;
 import com.disk.core.service.TrashService;
+import com.disk.core.config.JacksonTimeConfig;
 import com.disk.core.web.GlobalExceptionHandler;
 import com.disk.core.web.JwtAuthInterceptor;
 import com.disk.core.web.RequestTraceFilter;
@@ -27,8 +28,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.hamcrest.Matchers.endsWith;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
@@ -46,7 +49,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  */
 @WebMvcTest(controllers = {FileController.class, FolderController.class, SearchController.class})
 @Import({WebMvcConfig.class, JwtAuthInterceptor.class, RequestTraceFilter.class, GlobalExceptionHandler.class,
-        ControllerContractWebMvcTest.TestAuthConfig.class})
+        JacksonTimeConfig.class, ControllerContractWebMvcTest.TestAuthConfig.class})
 class ControllerContractWebMvcTest {
 
     @TestConfiguration
@@ -81,7 +84,8 @@ class ControllerContractWebMvcTest {
         String token = jwtService.generateToken(42L, "alice");
         String sha = "f".repeat(64);
         FileMetadataCache.FileDownloadMeta meta =
-                new FileMetadataCache.FileDownloadMeta(99L, 42L, "notes.md", "blobs/ff/notes", sha, 128L);
+                new FileMetadataCache.FileDownloadMeta(99L, 42L, "notes.md", "blobs/ff/notes", sha, 128L,
+                        LocalDateTime.of(2026, 12, 10, 0, 0));
         when(fileService.getDownloadMeta(42L, 99L)).thenReturn(meta);
 
         mockMvc.perform(get("/api/files/99/download")
@@ -89,6 +93,7 @@ class ControllerContractWebMvcTest {
                         .header(HttpHeaders.IF_NONE_MATCH, "\"" + sha + "\""))
                 .andExpect(status().isNotModified())
                 .andExpect(header().string(HttpHeaders.ETAG, "\"" + sha + "\""))
+                .andExpect(header().exists(HttpHeaders.LAST_MODIFIED))
                 .andExpect(header().string("X-File-SHA256", sha));
 
         verify(fileService, never()).streamDownload(eq(meta), org.mockito.ArgumentMatchers.any());
@@ -127,7 +132,16 @@ class ControllerContractWebMvcTest {
                 .andExpect(status().isOk())
                 .andExpect(header().string(HttpHeaders.ETAG, "\"" + newSha + "\""))
                 .andExpect(jsonPath("$.sha256").value(newSha))
-                .andExpect(jsonPath("$.updated_at").exists());
+                .andExpect(jsonPath("$.updated_at", endsWith("Z")));
+
+        when(folderService.resolveFolderPaths(42L, List.of(10L, 20L)))
+                .thenReturn(Map.of("10", "我的空间 / 笔记", "20", "我的空间 / 笔记 / 2026"));
+
+        mockMvc.perform(get("/api/folders/paths?ids=10,20")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.paths['10']").value("我的空间 / 笔记"))
+                .andExpect(jsonPath("$.paths['20']").value("我的空间 / 笔记 / 2026"));
 
         when(searchService.search(42L, "notes", null, 1, 50, null, null))
                 .thenReturn(new SearchService.SearchResult(

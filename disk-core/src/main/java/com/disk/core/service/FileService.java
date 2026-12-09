@@ -315,7 +315,8 @@ public class FileService {
                 file.getName(),
                 physical.getStorageKey(),
                 physical.getSha256(),
-                physical.getSize()
+                physical.getSize(),
+                file.getUpdatedAt() != null ? file.getUpdatedAt() : file.getCreatedAt()
         ));
     }
 

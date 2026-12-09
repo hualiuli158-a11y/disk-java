@@ -83,6 +83,22 @@ class FolderServiceTest {
         verify(catalogQueryMapper, never()).selectFolderContentsPage(userId, 1L, "name", "asc", 2, 8L);
     }
 
+    @Test
+    void shouldBatchResolveFolderPathsToRoot() {
+        long userId = 1L;
+        FolderEntity root = folder(1L, userId, null, "root");
+        FolderEntity projects = folder(10L, userId, 1L, "项目资料");
+        FolderEntity year = folder(20L, userId, 10L, "2026");
+
+        when(folderMapper.selectList(any()))
+                .thenReturn(List.of(year))
+                .thenReturn(List.of(projects))
+                .thenReturn(List.of(root));
+
+        var paths = folderService.resolveFolderPaths(userId, List.of(20L));
+        assertThat(paths).containsEntry("20", "我的空间 / 项目资料 / 2026");
+    }
+
     private FolderEntity folder(long id, long userId, Long parentId, String name) {
         FolderEntity f = new FolderEntity();
         f.setId(id);

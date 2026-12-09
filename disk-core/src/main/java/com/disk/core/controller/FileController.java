@@ -90,6 +90,10 @@ public class FileController {
         response.setHeader(HttpHeaders.ETAG, etag);
         response.setHeader("X-File-SHA256", meta.sha256());
         response.setHeader(HttpHeaders.CACHE_CONTROL, "private, no-cache");
+        if (meta.updatedAt() != null) {
+            response.setHeader(HttpHeaders.LAST_MODIFIED,
+                    DateTimeFormatter.RFC_1123_DATE_TIME.format(meta.updatedAt().atOffset(ZoneOffset.UTC)));
+        }
         if (ifNoneMatch != null && etag.equals(ifNoneMatch.trim())) {
             response.setStatus(HttpStatus.NOT_MODIFIED.value());
             return;

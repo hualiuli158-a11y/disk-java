@@ -6,6 +6,7 @@
 
 ```text
 disk-java
+├── frontend/                             # React 19 + TypeScript + Vite + CodeMirror 6 前端工作空间
 ├── deploy/
 │   ├── docker-compose-mid.yml            # 一键拉起 MySQL 8 + Redis 7 + RabbitMQ
 │   ├── docker-compose-observability.yml  # 一键拉起 Prometheus + Grafana 监控大盘

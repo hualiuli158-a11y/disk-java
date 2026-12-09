@@ -211,6 +211,71 @@ public class FolderService {
         return new FolderFilesResult(folderId, items);
     }
 
+    /**
+     * 批量解析目录面包屑展示路径（如 "我的空间 / 项目资料 / 2026"），
+     * 按层级前沿批量 IN 查询父链，供前端搜索结果页一次请求完成路径渲染，消除递归 N+1 请求。
+     */
+    public Map<String, String> resolveFolderPaths(long userId, List<Long> folderIds) {
+        if (folderIds == null || folderIds.isEmpty()) {
+            return Map.of();
+        }
+        Set<Long> targets = folderIds.stream()
+                .filter(id -> id != null && id > 0)
+                .limit(100)
+                .collect(Collectors.toSet());
+        if (targets.isEmpty()) {
+            return Map.of();
+        }
+
+        Map<Long, FolderEntity> loaded = new java.util.HashMap<>();
+        Set<Long> frontier = new java.util.HashSet<>(targets);
+        int depthGuard = 0;
+        while (!frontier.isEmpty() && depthGuard++ < 64) {
+            List<FolderEntity> batch = folderMapper.selectList(new LambdaQueryWrapper<FolderEntity>()
+                    .eq(FolderEntity::getUserId, userId)
+                    .eq(FolderEntity::getDeletionKey, "")
+                    .in(FolderEntity::getId, frontier));
+            frontier.clear();
+            for (FolderEntity folder : batch) {
+                loaded.put(folder.getId(), folder);
+            }
+            for (FolderEntity folder : batch) {
+                Long parentId = folder.getParentId();
+                if (parentId != null && !loaded.containsKey(parentId)) {
+                    frontier.add(parentId);
+                }
+            }
+        }
+
+        Map<String, String> paths = new java.util.LinkedHashMap<>();
+        for (Long targetId : targets) {
+            List<String> segments = new ArrayList<>();
+            Set<Long> visited = new java.util.HashSet<>();
+            Long cursor = targetId;
+            boolean reachedRoot = false;
+            while (cursor != null && visited.add(cursor)) {
+                FolderEntity current = loaded.get(cursor);
+                if (current == null) {
+                    break;
+                }
+                if (current.getParentId() == null) {
+                    reachedRoot = true;
+                    break;
+                }
+                segments.add(current.getName());
+                cursor = current.getParentId();
+            }
+            if (reachedRoot) {
+                java.util.Collections.reverse(segments);
+                List<String> full = new ArrayList<>(segments.size() + 1);
+                full.add("我的空间");
+                full.addAll(segments);
+                paths.put(String.valueOf(targetId), String.join(" / ", full));
+            }
+        }
+        return paths;
+    }
+
     @Transactional(rollbackFor = Exception.class)
     public FolderEntity createChildFolder(long userId, long parentId, String rawName) {
         String name = normalizeName(rawName);

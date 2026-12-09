@@ -25,8 +25,12 @@ public class AuthController {
     private final AccountService accountService;
 
     public record CredentialsRequest(
-            @NotBlank @Size(min = 3, max = 64) String username,
-            @NotBlank @Size(min = 6, max = 128) String password
+            @NotBlank(message = "用户名不能为空")
+            @Size(min = 2, max = 64, message = "用户名长度需在 2 到 64 个字符之间")
+            String username,
+            @NotBlank(message = "密码不能为空")
+            @Size(min = 6, max = 128, message = "密码长度至少需要 6 个字符")
+            String password
     ) {}
 
     @Operation(summary = "用户注册", description = "注册新账号并初始化个人根目录，返回 JWT access_token")

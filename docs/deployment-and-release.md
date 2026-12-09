@@ -110,7 +110,19 @@ ssh -F none -i $key -o IdentitiesOnly=yes root@<YOUR_SERVER_IP> "curl -s https:/
 ```
 看到 `{"storage":"up","database":"up","status":"ready"}` 即发版成功！
 
-### 第 5 步：提交代码到 Git
+### 第 5 步：（可选）如果改了 `frontend/` 前端代码，打包并同步静态资源
+线上 `disk-stack-frontend-1` 容器已将宿主机 `/srv/disk-java/frontend-dist` 挂载到 `/usr/share/nginx/html:ro`，日常更新前端也无需重新 `docker build`：
+```powershell
+cd e:\Java\disk\frontend
+npm run build
+
+$key = Join-Path $env:USERPROFILE '.ssh\id_ed25519_newserver'
+tar -czf "$env:TEMP\frontend-dist.tar.gz" -C "E:\Java\disk\frontend\dist" .
+scp -F none -i $key -o IdentitiesOnly=yes "$env:TEMP\frontend-dist.tar.gz" root@<YOUR_SERVER_IP>:/srv/disk-java/frontend-dist.tar.gz
+ssh -F none -i $key -o IdentitiesOnly=yes root@<YOUR_SERVER_IP> "rm -rf /srv/disk-java/frontend-dist/* && tar -xzf /srv/disk-java/frontend-dist.tar.gz -C /srv/disk-java/frontend-dist && chmod -R a+rX /srv/disk-java/frontend-dist && rm -f /srv/disk-java/frontend-dist.tar.gz"
+```
+
+### 第 6 步：提交代码到 Git
 ```powershell
 git status
 git add -A
