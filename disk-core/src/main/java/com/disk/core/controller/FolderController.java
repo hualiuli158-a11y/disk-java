@@ -63,6 +63,12 @@ public class FolderController {
         return folderService.listContents(UserContext.requireUserId(), folderId);
     }
 
+    @Operation(summary = "查询指定目录中的直接文件列表")
+    @GetMapping("/{id}/files")
+    public FolderService.FolderFilesResult listFiles(@PathVariable("id") long folderId) {
+        return folderService.listFiles(UserContext.requireUserId(), folderId);
+    }
+
     @Operation(summary = "重命名目录")
     @PatchMapping("/{id}")
     public FolderEntity renameFolder(@PathVariable("id") long folderId,

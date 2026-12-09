@@ -1,0 +1,197 @@
+package com.disk.core.service;
+
+import com.disk.common.concurrency.RedisQuotaGuard;
+import com.disk.common.exception.BizException;
+import com.disk.common.exception.ErrorCode;
+import com.disk.core.cache.FileMetadataCache;
+import com.disk.core.entity.FileEntity;
+import com.disk.core.entity.FileVersionEntity;
+import com.disk.core.entity.PhysicalFileEntity;
+import com.disk.core.mapper.FileMapper;
+import com.disk.core.mapper.FileVersionMapper;
+import com.disk.core.mapper.PhysicalFileMapper;
+import com.disk.core.mapper.UserMapper;
+import com.disk.core.outbox.OutboxEventWriter;
+import com.disk.storage.ObjectStorageClient;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.nio.charset.StandardCharsets;
+import java.time.LocalDateTime;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+@ExtendWith(MockitoExtension.class)
+class FileVersionServiceTest {
+
+    @Mock private FileMapper fileMapper;
+    @Mock private FileVersionMapper fileVersionMapper;
+    @Mock private PhysicalFileMapper physicalFileMapper;
+    @Mock private UserMapper userMapper;
+    @Mock private ObjectStorageClient storageClient;
+    @Mock private FileMetadataCache metadataCache;
+    @Mock private RedisQuotaGuard quotaGuard;
+    @Mock private OutboxEventWriter outboxEventWriter;
+    @Mock private TransactionTemplate transactionTemplate;
+
+    private FileVersionService service;
+
+    @BeforeEach
+    void setUp() {
+        service = new FileVersionService(
+                fileMapper, fileVersionMapper, physicalFileMapper, userMapper,
+                storageClient, metadataCache, quotaGuard, outboxEventWriter, transactionTemplate
+        );
+        lenient().when(transactionTemplate.execute(any())).thenAnswer(inv -> {
+            TransactionCallback<?> cb = inv.getArgument(0);
+            return cb.doInTransaction(mock(TransactionStatus.class));
+        });
+    }
+
+    @Test
+    void shouldParseValidStrongEtagAndRejectMissingOrWeak() {
+        String validSha = "a".repeat(64);
+        assertThat(service.parseStrongSha256Etag("\"" + validSha + "\"")).isEqualTo(validSha);
+
+        assertThatThrownBy(() -> service.parseStrongSha256Etag(null))
+                .isInstanceOf(BizException.class)
+                .extracting("errorCode")
+                .isEqualTo(ErrorCode.PRECONDITION_REQUIRED);
+
+        assertThatThrownBy(() -> service.parseStrongSha256Etag("W/\"" + validSha + "\""))
+                .isInstanceOf(BizException.class)
+                .extracting("errorCode")
+                .isEqualTo(ErrorCode.BAD_REQUEST);
+    }
+
+    @Test
+    void shouldUpdateContentCreateVersionAndEvictCaches() throws Exception {
+        long userId = 1L;
+        long fileId = 10L;
+        String oldSha = "1".repeat(64);
+        byte[] newBytes = "updated markdown content".getBytes(StandardCharsets.UTF_8);
+
+        FileEntity file = new FileEntity();
+        file.setId(fileId);
+        file.setUserId(userId);
+        file.setName("readme.md");
+        file.setPhysicalFileId(100L);
+        file.setDeletionKey("");
+
+        PhysicalFileEntity oldPhysical = new PhysicalFileEntity();
+        oldPhysical.setId(100L);
+        oldPhysical.setSha256(oldSha);
+        oldPhysical.setSize(10L);
+        oldPhysical.setStorageKey("blobs/11/old");
+
+        when(fileMapper.selectOne(any())).thenReturn(file);
+        when(physicalFileMapper.selectById(100L)).thenReturn(oldPhysical);
+        when(physicalFileMapper.selectOne(any())).thenReturn(null);
+        when(storageClient.put(anyString(), any())).thenReturn((long) newBytes.length);
+        when(userMapper.incrementQuotaIfEnough(userId, newBytes.length - 10L)).thenReturn(1);
+        doAnswer(inv -> {
+            PhysicalFileEntity p = inv.getArgument(0);
+            p.setId(200L);
+            return 1;
+        }).when(physicalFileMapper).insert(any(PhysicalFileEntity.class));
+
+        FileVersionService.UpdateContentResult res =
+                service.updateFileContent(userId, fileId, oldSha, newBytes, true);
+
+        assertThat(res.id()).isEqualTo(fileId);
+        assertThat(res.size()).isEqualTo(newBytes.length);
+        verify(fileMapper).updateById(any(FileEntity.class));
+        verify(fileVersionMapper).insert(any(FileVersionEntity.class));
+        verify(metadataCache).evict(fileId);
+        verify(quotaGuard).evict(userId);
+    }
+
+    @Test
+    void shouldRejectUpdateWhenIfMatchShaDoesNotMatch() {
+        FileEntity file = new FileEntity();
+        file.setId(10L);
+        file.setUserId(1L);
+        file.setPhysicalFileId(100L);
+        file.setDeletionKey("");
+
+        PhysicalFileEntity oldPhysical = new PhysicalFileEntity();
+        oldPhysical.setId(100L);
+        oldPhysical.setSha256("a".repeat(64));
+        oldPhysical.setSize(10L);
+
+        when(fileMapper.selectOne(any())).thenReturn(file);
+        when(physicalFileMapper.selectById(100L)).thenReturn(oldPhysical);
+
+        assertThatThrownBy(() -> service.updateFileContent(
+                1L, 10L, "b".repeat(64), "hello".getBytes(StandardCharsets.UTF_8), false))
+                .isInstanceOf(BizException.class)
+                .extracting("errorCode")
+                .isEqualTo(ErrorCode.PRECONDITION_FAILED);
+    }
+
+    @Test
+    void shouldRestorePreviousVersionAndAppendRestoreRecord() {
+        long userId = 1L;
+        long fileId = 10L;
+        long versionId = 5L;
+        String currentSha = "c".repeat(64);
+        String oldSha = "d".repeat(64);
+
+        FileEntity file = new FileEntity();
+        file.setId(fileId);
+        file.setUserId(userId);
+        file.setName("doc.md");
+        file.setPhysicalFileId(200L);
+        file.setDeletionKey("");
+
+        FileVersionEntity targetVersion = new FileVersionEntity();
+        targetVersion.setId(versionId);
+        targetVersion.setFileId(fileId);
+        targetVersion.setPhysicalFileId(100L);
+        targetVersion.setCreatedAt(LocalDateTime.now().minusHours(1));
+
+        PhysicalFileEntity currentPhysical = new PhysicalFileEntity();
+        currentPhysical.setId(200L);
+        currentPhysical.setSha256(currentSha);
+        currentPhysical.setSize(100L);
+        currentPhysical.setStorageKey("blobs/cc/cur");
+
+        PhysicalFileEntity oldPhysical = new PhysicalFileEntity();
+        oldPhysical.setId(100L);
+        oldPhysical.setSha256(oldSha);
+        oldPhysical.setSize(40L);
+        oldPhysical.setStorageKey("blobs/dd/old");
+
+        when(fileMapper.selectOne(any())).thenReturn(file);
+        when(fileVersionMapper.selectOne(any())).thenReturn(targetVersion);
+        when(physicalFileMapper.selectById(100L)).thenReturn(oldPhysical);
+        when(physicalFileMapper.selectById(200L)).thenReturn(currentPhysical);
+        when(physicalFileMapper.selectOne(any())).thenReturn(oldPhysical);
+
+        FileVersionService.UpdateContentResult res =
+                service.restoreFileVersion(userId, fileId, versionId, currentSha);
+
+        assertThat(res.sha256()).isEqualTo(oldSha);
+        assertThat(res.size()).isEqualTo(40L);
+        verify(userMapper).decrementQuotaSafely(eq(userId), eq(60L));
+        verify(fileVersionMapper).insert(any(FileVersionEntity.class));
+        verify(metadataCache).evict(fileId);
+        verify(quotaGuard).evict(userId);
+    }
+}

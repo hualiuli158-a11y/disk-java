@@ -6,6 +6,7 @@ import com.disk.core.cache.RootFolderCache;
 import com.disk.core.entity.FolderEntity;
 import com.disk.core.mapper.FileMapper;
 import com.disk.core.mapper.FolderMapper;
+import com.disk.core.mapper.PhysicalFileMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
@@ -23,6 +24,8 @@ class FolderServiceTest {
     private FolderMapper folderMapper;
     @Mock
     private FileMapper fileMapper;
+    @Mock
+    private PhysicalFileMapper physicalFileMapper;
     @Mock
     private RootFolderCache rootFolderCache;
 

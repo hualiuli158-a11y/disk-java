@@ -6,16 +6,24 @@ import com.disk.common.exception.ErrorCode;
 import com.disk.core.cache.RootFolderCache;
 import com.disk.core.entity.FileEntity;
 import com.disk.core.entity.FolderEntity;
+import com.disk.core.entity.PhysicalFileEntity;
 import com.disk.core.mapper.FileMapper;
 import com.disk.core.mapper.FolderMapper;
+import com.disk.core.mapper.PhysicalFileMapper;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 @Service
 @RequiredArgsConstructor
@@ -23,9 +31,27 @@ public class FolderService {
 
     private final FolderMapper folderMapper;
     private final FileMapper fileMapper;
+    private final PhysicalFileMapper physicalFileMapper;
     private final RootFolderCache rootFolderCache;
 
     public record FolderContents(FolderEntity folder, List<FolderEntity> folders, List<FileEntity> files) {}
+
+    public record FolderFileItem(
+            long id,
+            @JsonProperty("folder_id")
+            long folderId,
+            String name,
+            long size,
+            String sha256,
+            @JsonProperty("created_at")
+            LocalDateTime createdAt
+    ) {}
+
+    public record FolderFilesResult(
+            @JsonProperty("folder_id")
+            long folderId,
+            List<FolderFileItem> files
+    ) {}
 
     public FolderEntity getRootFolder(long userId) {
         return rootFolderCache.getOrLoad(userId, () -> Optional.ofNullable(
@@ -69,6 +95,38 @@ public class FolderService {
                 .eq(FileEntity::getDeletionKey, "")
                 .orderByAsc(FileEntity::getName));
         return new FolderContents(folder, childFolders, childFiles);
+    }
+
+    public FolderFilesResult listFiles(long userId, long folderId) {
+        requireActiveFolder(userId, folderId);
+        List<FileEntity> files = fileMapper.selectList(new LambdaQueryWrapper<FileEntity>()
+                .eq(FileEntity::getUserId, userId)
+                .eq(FileEntity::getFolderId, folderId)
+                .eq(FileEntity::getDeletionKey, "")
+                .orderByAsc(FileEntity::getName));
+        if (files.isEmpty()) {
+            return new FolderFilesResult(folderId, List.of());
+        }
+
+        Set<Long> physicalIds = files.stream()
+                .map(FileEntity::getPhysicalFileId)
+                .collect(Collectors.toSet());
+        Map<Long, PhysicalFileEntity> physicalMap = physicalFileMapper.selectBatchIds(physicalIds).stream()
+                .collect(Collectors.toMap(PhysicalFileEntity::getId, Function.identity()));
+
+        List<FolderFileItem> items = new ArrayList<>(files.size());
+        for (FileEntity file : files) {
+            PhysicalFileEntity physical = physicalMap.get(file.getPhysicalFileId());
+            items.add(new FolderFileItem(
+                    file.getId(),
+                    file.getFolderId(),
+                    file.getName(),
+                    physical != null ? physical.getSize() : 0L,
+                    physical != null ? physical.getSha256() : "",
+                    file.getCreatedAt()
+            ));
+        }
+        return new FolderFilesResult(folderId, items);
     }
 
     @Transactional(rollbackFor = Exception.class)
