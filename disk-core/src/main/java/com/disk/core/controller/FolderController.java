@@ -5,6 +5,8 @@ import com.disk.core.entity.FolderEntity;
 import com.disk.core.entity.TrashEntryEntity;
 import com.disk.core.service.FolderService;
 import com.disk.core.service.TrashService;
+import com.fasterxml.jackson.annotation.JsonAlias;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
@@ -18,6 +20,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
@@ -32,9 +35,14 @@ public class FolderController {
     private final FolderService folderService;
     private final TrashService trashService;
 
-    public record CreateFolderRequest(@NotNull Long parentId, @NotBlank String name) {}
+    public record CreateFolderRequest(
+            @NotNull @JsonProperty("parent_id") @JsonAlias("parentId") Long parentId,
+            @NotBlank String name
+    ) {}
     public record RenameFolderRequest(@NotBlank String name) {}
-    public record MoveFolderRequest(@NotNull Long targetParentId) {}
+    public record MoveFolderRequest(
+            @NotNull @JsonProperty("parent_id") @JsonAlias({"targetParentId", "target_parent_id"}) Long targetParentId
+    ) {}
 
     @Operation(summary = "查询根目录及一级子目录")
     @GetMapping("/root/children")
@@ -53,14 +61,22 @@ public class FolderController {
 
     @Operation(summary = "查询指定目录的子目录列表")
     @GetMapping("/{id}/children")
-    public List<FolderEntity> listChildren(@PathVariable("id") long folderId) {
-        return folderService.listChildren(UserContext.requireUserId(), folderId);
+    public Map<String, Object> listChildren(@PathVariable("id") long folderId) {
+        long userId = UserContext.requireUserId();
+        FolderEntity folder = folderService.requireActiveFolder(userId, folderId);
+        List<FolderEntity> children = folderService.listChildren(userId, folderId);
+        return Map.of("folder", folder, "children", children);
     }
 
-    @Operation(summary = "查询指定目录的完整内容（子目录 + 文件）")
+    @Operation(summary = "查询指定目录的完整内容（子目录 + 文件，支持分页排序）")
     @GetMapping("/{id}/contents")
-    public FolderService.FolderContents listContents(@PathVariable("id") long folderId) {
-        return folderService.listContents(UserContext.requireUserId(), folderId);
+    public FolderService.FolderContentsPage listContents(
+            @PathVariable("id") long folderId,
+            @RequestParam(value = "page", defaultValue = "1") int page,
+            @RequestParam(value = "page_size", defaultValue = "100") int pageSize,
+            @RequestParam(value = "sort", defaultValue = "name") String sort,
+            @RequestParam(value = "order", defaultValue = "asc") String order) {
+        return folderService.listContentsPage(UserContext.requireUserId(), folderId, page, pageSize, sort, order);
     }
 
     @Operation(summary = "查询指定目录中的直接文件列表")

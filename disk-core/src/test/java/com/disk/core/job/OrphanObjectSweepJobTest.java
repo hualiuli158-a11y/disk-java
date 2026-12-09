@@ -41,7 +41,7 @@ class OrphanObjectSweepJobTest {
         // 3. 老对象且无任何引用 -> 真正的孤儿对象，应写入 Outbox 清理
         var orphan = new ObjectStorageClient.StoredObjectMeta("blobs/03/orphan", 300, cutoff - 20_000);
 
-        when(storageClient.list("blobs/", "", 500)).thenReturn(List.of(fresh, referenced, orphan));
+        when(storageClient.list("blobs", "", 500)).thenReturn(List.of(fresh, referenced, orphan));
 
         PhysicalFileEntity dbRef = new PhysicalFileEntity();
         dbRef.setStorageKey("blobs/02/referenced");

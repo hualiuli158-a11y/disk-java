@@ -10,6 +10,7 @@ import com.disk.core.entity.PhysicalFileEntity;
 import com.disk.core.mapper.FileMapper;
 import com.disk.core.mapper.FolderMapper;
 import com.disk.core.mapper.PhysicalFileMapper;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -17,6 +18,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -35,6 +37,32 @@ public class FolderService {
     private final RootFolderCache rootFolderCache;
 
     public record FolderContents(FolderEntity folder, List<FolderEntity> folders, List<FileEntity> files) {}
+
+    public record ContentItem(
+            long id,
+            String type,
+            @JsonProperty("parent_id")
+            Long parentId,
+            String name,
+            @JsonInclude(JsonInclude.Include.NON_NULL)
+            Long size,
+            @JsonInclude(JsonInclude.Include.NON_NULL)
+            String sha256,
+            @JsonProperty("created_at")
+            LocalDateTime createdAt,
+            @JsonProperty("updated_at")
+            LocalDateTime updatedAt
+    ) {}
+
+    public record FolderContentsPage(
+            List<ContentItem> items,
+            int page,
+            @JsonProperty("page_size")
+            int pageSize,
+            long total,
+            @JsonProperty("total_pages")
+            long totalPages
+    ) {}
 
     public record FolderFileItem(
             long id,
@@ -95,6 +123,74 @@ public class FolderService {
                 .eq(FileEntity::getDeletionKey, "")
                 .orderByAsc(FileEntity::getName));
         return new FolderContents(folder, childFolders, childFiles);
+    }
+
+    public FolderContentsPage listContentsPage(long userId, long folderId, int page, int pageSize,
+                                               String rawSort, String rawOrder) {
+        requireActiveFolder(userId, folderId);
+        int safePage = Math.max(1, page);
+        int safePageSize = Math.min(Math.max(1, pageSize), 100);
+        String sort = (rawSort == null || rawSort.isBlank()) ? "name" : rawSort.trim().toLowerCase();
+        String order = (rawOrder == null || rawOrder.isBlank()) ? "asc" : rawOrder.trim().toLowerCase();
+
+        List<FolderEntity> childFolders = folderMapper.selectList(new LambdaQueryWrapper<FolderEntity>()
+                .eq(FolderEntity::getUserId, userId)
+                .eq(FolderEntity::getParentId, folderId)
+                .eq(FolderEntity::getDeletionKey, ""));
+        List<FileEntity> childFiles = fileMapper.selectList(new LambdaQueryWrapper<FileEntity>()
+                .eq(FileEntity::getUserId, userId)
+                .eq(FileEntity::getFolderId, folderId)
+                .eq(FileEntity::getDeletionKey, ""));
+
+        List<ContentItem> allItems = new ArrayList<>(childFolders.size() + childFiles.size());
+        for (FolderEntity f : childFolders) {
+            allItems.add(new ContentItem(
+                    f.getId(), "folder", f.getParentId(), f.getName(),
+                    null, null, f.getCreatedAt(), f.getUpdatedAt()
+            ));
+        }
+        if (!childFiles.isEmpty()) {
+            Set<Long> physicalIds = childFiles.stream()
+                    .map(FileEntity::getPhysicalFileId)
+                    .collect(Collectors.toSet());
+            Map<Long, PhysicalFileEntity> physicalMap = physicalFileMapper.selectBatchIds(physicalIds).stream()
+                    .collect(Collectors.toMap(PhysicalFileEntity::getId, Function.identity()));
+            for (FileEntity file : childFiles) {
+                PhysicalFileEntity physical = physicalMap.get(file.getPhysicalFileId());
+                allItems.add(new ContentItem(
+                        file.getId(), "file", file.getFolderId(), file.getName(),
+                        physical != null ? physical.getSize() : 0L,
+                        physical != null ? physical.getSha256() : "",
+                        file.getCreatedAt(), file.getUpdatedAt()
+                ));
+            }
+        }
+
+        // 目录始终排在文件前面（与 Go 原版体验一致），同类型内按指定字段排序
+        Comparator<ContentItem> primary = switch (sort) {
+            case "size" -> Comparator.comparingLong(item -> item.size() != null ? item.size() : -1L);
+            case "created_at" -> Comparator.comparing(ContentItem::createdAt,
+                    Comparator.nullsFirst(Comparator.naturalOrder()));
+            case "updated_at" -> Comparator.comparing(ContentItem::updatedAt,
+                    Comparator.nullsFirst(Comparator.naturalOrder()));
+            default -> Comparator.comparing(ContentItem::name, String.CASE_INSENSITIVE_ORDER);
+        };
+        if ("desc".equals(order)) {
+            primary = primary.reversed();
+        }
+        Comparator<ContentItem> comparator = Comparator
+                .comparingInt((ContentItem item) -> "folder".equals(item.type()) ? 0 : 1)
+                .thenComparing(primary)
+                .thenComparingLong(ContentItem::id);
+        allItems.sort(comparator);
+
+        long total = allItems.size();
+        long totalPages = total == 0 ? 0 : (total + safePageSize - 1) / safePageSize;
+        int from = (safePage - 1) * safePageSize;
+        List<ContentItem> pageItems = from >= allItems.size()
+                ? List.of()
+                : allItems.subList(from, Math.min(from + safePageSize, allItems.size()));
+        return new FolderContentsPage(pageItems, safePage, safePageSize, total, totalPages);
     }
 
     public FolderFilesResult listFiles(long userId, long folderId) {

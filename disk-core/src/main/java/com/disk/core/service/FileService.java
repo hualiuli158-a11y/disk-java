@@ -18,6 +18,7 @@ import com.disk.core.mapper.UserMapper;
 import com.disk.core.observability.DiskMetrics;
 import com.disk.core.outbox.OutboxEventWriter;
 import com.disk.storage.ObjectStorageClient;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DuplicateKeyException;
@@ -66,12 +67,12 @@ public class FileService {
     private final DiskProperties properties;
 
     public record UploadResult(
-            long fileId,
-            long folderId,
+            @JsonProperty("id") long fileId,
+            @JsonProperty("folder_id") long folderId,
             String name,
             long size,
             String sha256,
-            boolean instantUpload
+            @JsonProperty("instant_upload") boolean instantUpload
     ) {}
 
     public UploadResult upload(long userId, long folderId, MultipartFile multipartFile) {

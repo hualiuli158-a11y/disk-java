@@ -60,6 +60,8 @@ public class AuthController {
         return Map.of(
                 "id", user.getId(),
                 "username", user.getUsername(),
+                "used_quota", user.getUsedQuota(),
+                "quota_limit", user.getQuotaLimit(),
                 "create_time", user.getCreateTime()
         );
     }
@@ -70,9 +72,9 @@ public class AuthController {
         UserEntity user = accountService.getUserById(UserContext.requireUserId());
         long remaining = Math.max(0L, user.getQuotaLimit() - user.getUsedQuota());
         return Map.of(
-                "used_quota", user.getUsedQuota(),
-                "quota_limit", user.getQuotaLimit(),
-                "remaining_quota", remaining
+                "used", user.getUsedQuota(),
+                "limit", user.getQuotaLimit(),
+                "remaining", remaining
         );
     }
 }

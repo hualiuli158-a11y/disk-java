@@ -20,6 +20,7 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(ec.getHttpStatus())
                 .body(Map.of(
                         "code", ec.getCode(),
+                        "msg", ex.getMessage(),
                         "error", ex.getMessage()
                 ));
     }
@@ -33,6 +34,7 @@ public class GlobalExceptionHandler {
         return ResponseEntity.badRequest()
                 .body(Map.of(
                         "code", ErrorCode.BAD_REQUEST.getCode(),
+                        "msg", message,
                         "error", message
                 ));
     }
@@ -43,6 +45,7 @@ public class GlobalExceptionHandler {
         return ResponseEntity.internalServerError()
                 .body(Map.of(
                         "code", ErrorCode.INTERNAL_ERROR.getCode(),
+                        "msg", ErrorCode.INTERNAL_ERROR.getDefaultMessage(),
                         "error", ErrorCode.INTERNAL_ERROR.getDefaultMessage()
                 ));
     }

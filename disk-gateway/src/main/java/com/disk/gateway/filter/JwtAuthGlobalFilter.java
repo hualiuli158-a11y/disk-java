@@ -83,7 +83,7 @@ public class JwtAuthGlobalFilter implements GlobalFilter, Ordered {
         response.setStatusCode(HttpStatus.UNAUTHORIZED);
         response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
         response.getHeaders().set(HEADER_REQUEST_ID, requestId);
-        byte[] body = ("{\"code\":\"UNAUTHORIZED\",\"error\":\"" + message + "\"}")
+        byte[] body = ("{\"code\":\"UNAUTHORIZED\",\"msg\":\"" + message + "\",\"error\":\"" + message + "\"}")
                 .getBytes(StandardCharsets.UTF_8);
         DataBuffer buffer = response.bufferFactory().wrap(body);
         return response.writeWith(Mono.just(buffer));

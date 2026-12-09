@@ -158,7 +158,7 @@ public class FileVersionService {
             final String finalStorageKey = storageKeyToUse;
             UpdateContentResult result = transactionTemplate.execute(status ->
                     commitContentUpdate(userId, fileId, expectedSha256, newSha256, newSize, finalStorageKey,
-                            createVersion, "manual_save", null)
+                            createVersion, "edit", null)
             );
             newlyStoredKey = null;
             metadataCache.evict(fileId);

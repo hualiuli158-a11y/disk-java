@@ -176,7 +176,7 @@ public class GrpcObjectStorageClient implements ObjectStorageClient {
     @Override
     public boolean isHealthy() {
         try {
-            list("", "", 1);
+            list("blobs", "", 1);
             return true;
         } catch (Exception e) {
             log.warn("gRPC object storage health check failed: {}", e.getMessage());

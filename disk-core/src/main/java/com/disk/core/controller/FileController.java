@@ -7,6 +7,8 @@ import com.disk.core.entity.TrashEntryEntity;
 import com.disk.core.service.FileService;
 import com.disk.core.service.FileVersionService;
 import com.disk.core.service.TrashService;
+import com.fasterxml.jackson.annotation.JsonAlias;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
@@ -52,9 +54,15 @@ public class FileController {
     private final FileVersionService fileVersionService;
     private final TrashService trashService;
 
-    public record InstantUploadRequest(@NotNull Long folderId, @NotBlank String name, @NotBlank String sha256) {}
+    public record InstantUploadRequest(
+            @NotNull @JsonProperty("folder_id") @JsonAlias("folderId") Long folderId,
+            @NotBlank String name,
+            @NotBlank String sha256
+    ) {}
     public record RenameFileRequest(@NotBlank String name) {}
-    public record MoveFileRequest(@NotNull Long targetFolderId) {}
+    public record MoveFileRequest(
+            @NotNull @JsonProperty("folder_id") @JsonAlias({"targetFolderId", "target_folder_id"}) Long targetFolderId
+    ) {}
 
     @Operation(summary = "上传文件", description = "支持并发限流、配额预扣与内容去重秒传")
     @PostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -87,6 +95,8 @@ public class FileController {
         response.setStatus(HttpStatus.OK.value());
         response.setContentType(MediaType.APPLICATION_OCTET_STREAM_VALUE);
         response.setHeader(HttpHeaders.ETAG, etag);
+        response.setHeader("X-File-SHA256", meta.sha256());
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
         response.setContentLengthLong(meta.size());
         ContentDisposition disposition = ContentDisposition.attachment()
                 .filename(meta.name(), StandardCharsets.UTF_8)

@@ -31,7 +31,7 @@ public class OrphanObjectSweepJob {
 
     private static final String LOCK_KEY = "disk:job:lock:orphan_sweep";
     private static final Duration LOCK_TTL = Duration.ofMinutes(30);
-    private static final String BLOB_PREFIX = "blobs/";
+    private static final String BLOB_PREFIX = "blobs";
     private static final int PAGE_SIZE = 500;
 
     private final ObjectStorageClient storageClient;
