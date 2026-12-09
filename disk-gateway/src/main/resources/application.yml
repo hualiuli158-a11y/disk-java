@@ -34,6 +34,11 @@ spring:
                 redis-rate-limiter.burstCapacity: 200
                 key-resolver: "#{@userOrIpKeyResolver}"
 
+        - id: disk-core-docs
+          uri: ${DISK_CORE_URI:http://127.0.0.1:8080}
+          predicates:
+            - Path=/swagger-ui.html,/swagger-ui/**,/v3/api-docs,/v3/api-docs/**
+
 disk:
   jwt:
     secret: ${JWT_SECRET:0123456789abcdef0123456789abcdef}

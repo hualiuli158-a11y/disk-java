@@ -3,6 +3,9 @@ package com.disk.core.controller;
 import com.disk.common.auth.UserContext;
 import com.disk.core.entity.UserEntity;
 import com.disk.core.service.AccountService;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.security.SecurityRequirements;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
@@ -14,6 +17,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.util.Map;
 
+@Tag(name = "1. 账号与认证", description = "用户注册、登录及个人信息与配额查询")
 @RestController
 @RequiredArgsConstructor
 public class AuthController {
@@ -25,6 +29,8 @@ public class AuthController {
             @NotBlank @Size(min = 6, max = 128) String password
     ) {}
 
+    @Operation(summary = "用户注册", description = "注册新账号并初始化个人根目录，返回 JWT access_token")
+    @SecurityRequirements
     @PostMapping("/register")
     public Map<String, Object> register(@Valid @RequestBody CredentialsRequest req) {
         AccountService.AuthResult res = accountService.register(req.username().trim(), req.password());
@@ -35,6 +41,8 @@ public class AuthController {
         );
     }
 
+    @Operation(summary = "用户登录", description = "校验用户名密码并返回 JWT access_token（连续失败过多会触发临时锁定）")
+    @SecurityRequirements
     @PostMapping("/login")
     public Map<String, Object> login(@Valid @RequestBody CredentialsRequest req) {
         AccountService.AuthResult res = accountService.login(req.username().trim(), req.password());
@@ -45,6 +53,7 @@ public class AuthController {
         );
     }
 
+    @Operation(summary = "查询当前用户信息")
     @GetMapping("/api/profile")
     public Map<String, Object> profile() {
         UserEntity user = accountService.getUserById(UserContext.requireUserId());
@@ -55,6 +64,7 @@ public class AuthController {
         );
     }
 
+    @Operation(summary = "查询当前用户存储配额")
     @GetMapping("/api/quota")
     public Map<String, Object> quota() {
         UserEntity user = accountService.getUserById(UserContext.requireUserId());
