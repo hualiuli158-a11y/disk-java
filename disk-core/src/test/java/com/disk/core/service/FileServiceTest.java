@@ -16,6 +16,7 @@ import com.disk.core.mapper.PhysicalFileMapper;
 import com.disk.core.mapper.UserMapper;
 import com.disk.core.observability.DiskMetrics;
 import com.disk.core.outbox.OutboxEventWriter;
+import com.disk.core.tx.DeadlockRetryExecutor;
 import com.disk.storage.ObjectStorageClient;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -79,7 +80,7 @@ class FileServiceTest {
         fileService = new FileService(
                 fileMapper, physicalFileMapper, fileVersionMapper, userMapper,
                 folderService, storageClient, concurrencyGuard, quotaGuard,
-                metadataCache, transactionTemplate, outboxEventWriter,
+                metadataCache, new DeadlockRetryExecutor(transactionTemplate), outboxEventWriter,
                 new DiskMetrics(meterRegistry), props, challengeService
         );
 
@@ -282,5 +283,10 @@ class FileServiceTest {
                 .isInstanceOf(BizException.class)
                 .extracting("errorCode")
                 .isEqualTo(ErrorCode.FORBIDDEN);
+
+        // 5. 验证超大文件（100 MiB）的挑战区间严格收敛在前 1 MiB 以内，阻断流式空读放大
+        var largeChallenge = challengeService.issueChallenge(userId, sha, 100L * 1024 * 1024);
+        assertThat(largeChallenge.offset() + largeChallenge.length())
+                .isLessThanOrEqualTo(InstantUploadChallengeService.MAX_CHALLENGE_PREFIX_BYTES);
     }
 }

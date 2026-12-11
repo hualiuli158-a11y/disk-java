@@ -1,5 +1,5 @@
 server:
-  port: ${PORT:8082}
+  port: ${PORT:8080}
   tomcat:
     threads:
       min-spare: 16

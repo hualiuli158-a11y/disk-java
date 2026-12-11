@@ -17,6 +17,7 @@ import com.disk.core.mapper.PhysicalFileMapper;
 import com.disk.core.mapper.TrashEntryMapper;
 import com.disk.core.mapper.UserMapper;
 import com.disk.core.outbox.OutboxEventWriter;
+import com.disk.core.tx.DeadlockRetryExecutor;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -56,6 +57,7 @@ public class TrashService {
     private final FileMetadataCache metadataCache;
     private final RedisQuotaGuard quotaGuard;
     private final OutboxEventWriter outboxEventWriter;
+    private final DeadlockRetryExecutor deadlockRetryExecutor;
 
     public List<TrashEntryEntity> listTrash(long userId) {
         return trashEntryMapper.selectList(new LambdaQueryWrapper<TrashEntryEntity>()
@@ -185,13 +187,16 @@ public class TrashService {
     }
 
     /**
-     * 永久删除回收站条目：
+     * 永久删除回收站条目（外层包裹死锁自动重试，在每次重试中开启独立新短事务）：
      * 1. 硬删逻辑文件、历史版本、子目录与回收站条目
      * 2. 原子返还用户配额
-     * 3. 核查物理文件是否仍有其他 files 或 file_versions 引用；若引用归零则删 physical_files 并写入 Outbox 事件
+     * 3. 按物理 ID 升序加排他锁核查引用；若引用归零则删 physical_files 并写入 Outbox 事件
      */
-    @Transactional(rollbackFor = Exception.class)
     public int permanentlyDelete(long userId, long trashId) {
+        return deadlockRetryExecutor.execute(() -> doPermanentlyDeleteInTx(userId, trashId));
+    }
+
+    private int doPermanentlyDeleteInTx(long userId, long trashId) {
         TrashEntryEntity entry = requireTrashEntry(userId, trashId);
 
         List<FileEntity> filesToDelete = fileMapper.selectList(new LambdaQueryWrapper<FileEntity>()

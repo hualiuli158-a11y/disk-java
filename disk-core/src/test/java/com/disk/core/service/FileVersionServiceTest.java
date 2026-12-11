@@ -12,6 +12,7 @@ import com.disk.core.mapper.FileVersionMapper;
 import com.disk.core.mapper.PhysicalFileMapper;
 import com.disk.core.mapper.UserMapper;
 import com.disk.core.outbox.OutboxEventWriter;
+import com.disk.core.tx.DeadlockRetryExecutor;
 import com.disk.storage.ObjectStorageClient;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -57,7 +58,8 @@ class FileVersionServiceTest {
     void setUp() {
         service = new FileVersionService(
                 fileMapper, fileVersionMapper, physicalFileMapper, userMapper,
-                storageClient, metadataCache, quotaGuard, outboxEventWriter, transactionTemplate
+                storageClient, metadataCache, quotaGuard, outboxEventWriter,
+                new DeadlockRetryExecutor(transactionTemplate)
         );
         lenient().when(transactionTemplate.execute(any())).thenAnswer(inv -> {
             TransactionCallback<?> cb = inv.getArgument(0);

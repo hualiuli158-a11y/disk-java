@@ -12,11 +12,15 @@ import com.disk.core.mapper.PhysicalFileMapper;
 import com.disk.core.mapper.TrashEntryMapper;
 import com.disk.core.mapper.UserMapper;
 import com.disk.core.outbox.OutboxEventWriter;
+import com.disk.core.tx.DeadlockRetryExecutor;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.List;
 
@@ -24,6 +28,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -41,9 +46,22 @@ class TrashServiceTest {
     @Mock private FileMetadataCache metadataCache;
     @Mock private RedisQuotaGuard quotaGuard;
     @Mock private OutboxEventWriter outboxEventWriter;
+    @Mock private TransactionTemplate transactionTemplate;
 
-    @InjectMocks
     private TrashService trashService;
+
+    @BeforeEach
+    void setUp() {
+        when(transactionTemplate.execute(any())).thenAnswer(inv -> {
+            TransactionCallback<?> cb = inv.getArgument(0);
+            return cb.doInTransaction(mock(TransactionStatus.class));
+        });
+        trashService = new TrashService(
+                trashEntryMapper, fileMapper, folderMapper, fileVersionMapper, physicalFileMapper,
+                userMapper, folderService, metadataCache, quotaGuard, outboxEventWriter,
+                new DeadlockRetryExecutor(transactionTemplate)
+        );
+    }
 
     @Test
     void shouldEnqueueOutboxDeleteWhenLastPhysicalReferenceIsRemoved() {

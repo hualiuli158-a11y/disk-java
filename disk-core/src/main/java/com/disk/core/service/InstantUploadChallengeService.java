@@ -18,23 +18,28 @@ import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.HexFormat;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 秒传持有性挑战证明（Proof-of-Possession, PoP）服务：
- * 防止攻击者仅凭已知/泄露的 SHA-256 摘要越权挂载读取他人文件内容。
- * 流程：
- * 1. 服务端随机选取物理文件内一段 [offset, offset + length) 字节区间并生成 128-bit 随机 nonce，签发 60s 一次性 challenge token；
- * 2. 客户端读取本地文件对应切片，计算 SHA-256(UTF8(nonce) || file[offset : offset + length]) 提交；
- * 3. 服务端原子消费（一次性防重放）challenge token，按区间读取底层存储块做常量时间比对，通过才允许秒传建档。
+ * 1. 防越权读取：服务端随机选取字节区间并生成 128-bit 随机 nonce，签发 60s 一次性 challenge token；
+ * 2. 防读取放大攻击：由于底层 gRPC Get 流从偏移 0 顺序读取，将挑战抽样窗口严格限制在文件前 1 MiB 内（跳过前 64B 固定文件魔数头），
+ *    使单次校验的内部最大流式读取开销恒定 <= 1 MiB，同时叠加单用户每分钟最多 30 次的独立秒传探测限流。
  */
 @Slf4j
 @Component
 public class InstantUploadChallengeService {
 
+    public static final long MAX_CHALLENGE_PREFIX_BYTES = 1024L * 1024L; // 1 MiB 上限，阻断深偏移流式空读放大
+    public static final int MAX_PROBES_PER_MINUTE = 30;
+
     private static final String REDIS_KEY_PREFIX = "disk:instant:pop:";
+    private static final String RATE_LIMIT_KEY_PREFIX = "disk:instant:ratelimit:";
     private static final Duration CHALLENGE_TTL = Duration.ofSeconds(60);
+    private static final Duration RATE_LIMIT_WINDOW = Duration.ofSeconds(60);
     private static final int MIN_SLICE_BYTES = 1024;
     private static final int MAX_SLICE_BYTES = 4096;
+    private static final long MAGIC_HEADER_SKIP_BYTES = 64L;
 
     public record ChallengeView(
             String token,
@@ -59,6 +64,10 @@ public class InstantUploadChallengeService {
             .maximumSize(10_000)
             .expireAfterWrite(CHALLENGE_TTL)
             .build();
+    private final Cache<Long, AtomicInteger> localRateLimitFallback = Caffeine.newBuilder()
+            .maximumSize(10_000)
+            .expireAfterWrite(RATE_LIMIT_WINDOW)
+            .build();
 
     public InstantUploadChallengeService(StringRedisTemplate redisTemplate,
                                          ObjectStorageClient storageClient,
@@ -68,20 +77,49 @@ public class InstantUploadChallengeService {
         this.objectMapper = objectMapper;
     }
 
+    /**
+     * 针对秒传接口的独立每用户限流（默认 30 次/分钟），防止恶意高频刷挑战放大底层存储读流量。
+     */
+    public void assertInstantProbeRateLimit(long userId) {
+        String key = RATE_LIMIT_KEY_PREFIX + userId;
+        try {
+            var ops = redisTemplate.opsForValue();
+            Long count = ops.increment(key);
+            if (count != null && count == 1L) {
+                redisTemplate.expire(key, RATE_LIMIT_WINDOW);
+            }
+            if (count != null && count > MAX_PROBES_PER_MINUTE) {
+                throw new BizException(ErrorCode.TOO_MANY_REQUESTS, "秒传探测过于频繁，请稍后再试");
+            }
+            return;
+        } catch (BizException e) {
+            throw e;
+        } catch (Exception e) {
+            log.debug("Redis unavailable for instant upload rate limit, using local fallback: {}", e.getMessage());
+        }
+
+        AtomicInteger counter = localRateLimitFallback.get(userId, k -> new AtomicInteger(0));
+        if (counter.incrementAndGet() > MAX_PROBES_PER_MINUTE) {
+            throw new BizException(ErrorCode.TOO_MANY_REQUESTS, "秒传探测过于频繁，请稍后再试");
+        }
+    }
+
     public ChallengeView issueChallenge(long userId, String sha256, long fileSize) {
+        long searchableSpan = Math.min(fileSize, MAX_CHALLENGE_PREFIX_BYTES);
         int sliceLen;
         long offset;
-        if (fileSize <= 0) {
+        if (searchableSpan <= 0) {
             sliceLen = 0;
             offset = 0L;
-        } else if (fileSize <= MAX_SLICE_BYTES) {
-            sliceLen = (int) fileSize;
+        } else if (searchableSpan <= MAX_SLICE_BYTES) {
+            sliceLen = (int) searchableSpan;
             offset = 0L;
         } else {
-            int maxWindow = (int) Math.min(MAX_SLICE_BYTES, fileSize);
+            int maxWindow = (int) Math.min(MAX_SLICE_BYTES, searchableSpan);
             sliceLen = MIN_SLICE_BYTES + secureRandom.nextInt(maxWindow - MIN_SLICE_BYTES + 1);
-            long maxOffset = fileSize - sliceLen;
-            offset = nextRandomOffset(maxOffset);
+            long maxOffset = searchableSpan - sliceLen;
+            long minOffset = Math.min(MAGIC_HEADER_SKIP_BYTES, maxOffset);
+            offset = minOffset + nextRandomOffset(maxOffset - minOffset);
         }
 
         byte[] nonceBytes = new byte[16];

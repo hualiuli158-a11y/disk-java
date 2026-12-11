@@ -13,7 +13,9 @@ import com.disk.core.mapper.FileMapper;
 import com.disk.core.mapper.FileVersionMapper;
 import com.disk.core.mapper.PhysicalFileMapper;
 import com.disk.core.mapper.UserMapper;
+import com.disk.core.observability.DiskMetrics;
 import com.disk.core.outbox.OutboxEventWriter;
+import com.disk.core.tx.DeadlockRetryExecutor;
 import com.disk.storage.ObjectStorageClient;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
@@ -64,7 +66,7 @@ public class FileVersionService {
     private final FileMetadataCache metadataCache;
     private final RedisQuotaGuard quotaGuard;
     private final OutboxEventWriter outboxEventWriter;
-    private final TransactionTemplate transactionTemplate;
+    private final DeadlockRetryExecutor deadlockRetryExecutor;
 
     public record FileVersionItem(
             long id,
@@ -161,9 +163,10 @@ public class FileVersionService {
             try {
                 final String finalStorageKey = storageKeyToUse;
                 final boolean finalHasFreshBlob = hasFreshBlob;
-                CommitOutcome outcome = transactionTemplate.execute(status ->
+                final Long knownTargetId = (!finalHasFreshBlob && existingPhysical != null) ? existingPhysical.getId() : null;
+                CommitOutcome outcome = deadlockRetryExecutor.execute(() ->
                         commitContentUpdate(userId, fileId, expectedSha256, newSha256, newSize,
-                                finalStorageKey, finalHasFreshBlob, createVersion, "edit", null)
+                                finalStorageKey, finalHasFreshBlob, knownTargetId, createVersion, "edit", null)
                 );
                 if (outcome == null) {
                     throw new BizException(ErrorCode.INTERNAL_ERROR, "文件内容更新提交失败");
@@ -262,10 +265,10 @@ public class FileVersionService {
             throw new BizException(ErrorCode.NOT_FOUND, "历史版本物理对象不存在");
         }
 
-        CommitOutcome outcome = transactionTemplate.execute(status ->
+        CommitOutcome outcome = deadlockRetryExecutor.execute(() ->
                 commitContentUpdate(userId, fileId, expectedSha256,
                         targetPhysical.getSha256(), targetPhysical.getSize(), targetPhysical.getStorageKey(),
-                        false, true, "restore", versionId)
+                        false, targetPhysical.getId(), true, "restore", versionId)
         );
         if (outcome == null) {
             throw new BizException(ErrorCode.INTERNAL_ERROR, "历史版本恢复提交失败");
@@ -279,8 +282,9 @@ public class FileVersionService {
 
     private CommitOutcome commitContentUpdate(long userId, long fileId, String expectedSha256,
                                               String newSha256, long newSize, String storageKey,
-                                              boolean hasFreshBlob, boolean createVersion,
-                                              String versionSource, Long restoredFromVersionId) {
+                                              boolean hasFreshBlob, Long expectedTargetPhysicalId,
+                                              boolean createVersion, String versionSource,
+                                              Long restoredFromVersionId) {
         // 1. 当前读加行级排他锁，消除 MySQL RR 隔离级别下快照读并发覆盖漏洞
         FileEntity lockedFile = fileMapper.selectActiveForUpdate(userId, fileId);
         if (lockedFile == null) {
@@ -294,7 +298,12 @@ public class FileVersionService {
             throw new BizException(ErrorCode.PRECONDITION_FAILED, "文件已被其他操作修改，请刷新后重试");
         }
 
-        // 2. 获取并锁定目标 physical_files 行（与物理删除路径在同一把行锁上串行化）
+        // 2. 当新旧物理记录均已存在且 oldId < targetId 时，先按 ID 升序锁住 oldPhysical，消除交叉编辑 (A<->B) 的 AB-BA 死锁环
+        if (expectedTargetPhysicalId != null && oldPhysical.getId() < expectedTargetPhysicalId) {
+            physicalFileMapper.selectByIdForUpdate(oldPhysical.getId());
+        }
+
+        // 3. 获取并锁定目标 physical_files 行（与物理删除路径在同一把行锁上串行化）
         LocalDateTime now = LocalDateTime.now();
         PhysicalFileEntity targetPhysical = physicalFileMapper.selectBySha256ForUpdate(newSha256);
         if (targetPhysical == null) {

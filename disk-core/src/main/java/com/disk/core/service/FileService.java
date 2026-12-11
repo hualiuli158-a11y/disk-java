@@ -18,6 +18,7 @@ import com.disk.core.mapper.PhysicalFileMapper;
 import com.disk.core.mapper.UserMapper;
 import com.disk.core.observability.DiskMetrics;
 import com.disk.core.outbox.OutboxEventWriter;
+import com.disk.core.tx.DeadlockRetryExecutor;
 import com.disk.storage.ObjectStorageClient;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
@@ -26,7 +27,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
@@ -64,7 +64,7 @@ public class FileService {
     private final RedisUploadConcurrencyGuard concurrencyGuard;
     private final RedisQuotaGuard quotaGuard;
     private final FileMetadataCache metadataCache;
-    private final TransactionTemplate transactionTemplate;
+    private final DeadlockRetryExecutor deadlockRetryExecutor;
     private final OutboxEventWriter outboxEventWriter;
     private final DiskMetrics diskMetrics;
     private final DiskProperties properties;
@@ -163,7 +163,7 @@ public class FileService {
                     final String finalStorageKey = storageKeyToUse;
                     final long finalSize = actualSize;
                     final boolean finalHasFreshBlob = hasFreshBlob;
-                    CommitFileOutcome outcome = transactionTemplate.execute(status ->
+                    CommitFileOutcome outcome = deadlockRetryExecutor.execute(() ->
                             commitFileMetadata(userId, folderId, fileName, sha256, finalSize, finalStorageKey, finalHasFreshBlob)
                     );
                     if (outcome == null || outcome.file() == null) {
@@ -212,6 +212,7 @@ public class FileService {
      */
     public InstantUploadDecision probeOrCompleteInstantUpload(long userId, long folderId, String rawFileName,
                                                               String rawSha256, String challengeToken, String proofSha256) {
+        challengeService.assertInstantProbeRateLimit(userId);
         String fileName = normalizeFileName(rawFileName);
         if (rawSha256 == null || !rawSha256.trim().matches("^[0-9a-fA-F]{64}$")) {
             throw new BizException(ErrorCode.BAD_REQUEST, "非法的 SHA-256 摘要");
@@ -237,7 +238,7 @@ public class FileService {
 
         CommitFileOutcome outcome;
         try {
-            outcome = transactionTemplate.execute(status ->
+            outcome = deadlockRetryExecutor.execute(() ->
                     commitFileMetadata(userId, folderId, fileName, physical.getSha256(),
                             physical.getSize(), physical.getStorageKey(), false)
             );
