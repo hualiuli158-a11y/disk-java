@@ -10,7 +10,10 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.amqp.AmqpException;
+import org.springframework.amqp.core.Message;
+import org.springframework.amqp.core.MessageProperties;
+import org.springframework.amqp.core.ReturnedMessage;
+import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 
 import java.time.LocalDateTime;
@@ -20,8 +23,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -39,24 +41,29 @@ class OutboxRelaySchedulerTest {
     }
 
     @Test
-    void shouldSkipEventClaimedByAnotherInstanceAndDispatchClaimedEvent() {
+    void shouldSkipEventClaimedByAnotherInstanceAndMarkSentOnlyAfterBrokerConfirmAck() {
         OutboxEventEntity e1 = pendingEvent(1L, "ev-1", "blobs/aa/1");
         OutboxEventEntity e2 = pendingEvent(2L, "ev-2", "blobs/bb/2");
 
         when(outboxEventMapper.selectList(any())).thenReturn(List.of(e1, e2));
         when(outboxEventMapper.claimForDispatch(eq(1L), any(LocalDateTime.class), any(LocalDateTime.class)))
-                .thenReturn(0); // 已被其他实例抢占
+                .thenReturn(0);
         when(outboxEventMapper.claimForDispatch(eq(2L), any(LocalDateTime.class), any(LocalDateTime.class)))
                 .thenReturn(1);
+        doAnswer(inv -> {
+            CorrelationData cd = inv.getArgument(3);
+            cd.getFuture().complete(new CorrelationData.Confirm(true, null));
+            return null;
+        }).when(rabbitTemplate).convertAndSend(
+                eq(StorageCleanupRabbitConfig.STORAGE_EXCHANGE),
+                eq(StorageCleanupRabbitConfig.STORAGE_CLEANUP_ROUTING_KEY),
+                anyString(),
+                any(CorrelationData.class)
+        );
 
         int sent = scheduler.relayPendingEvents();
 
         assertThat(sent).isEqualTo(1);
-        verify(rabbitTemplate).convertAndSend(
-                eq(StorageCleanupRabbitConfig.STORAGE_EXCHANGE),
-                eq(StorageCleanupRabbitConfig.STORAGE_CLEANUP_ROUTING_KEY),
-                anyString()
-        );
         ArgumentCaptor<OutboxEventEntity> captor = ArgumentCaptor.forClass(OutboxEventEntity.class);
         verify(outboxEventMapper).updateById(captor.capture());
         assertThat(captor.getValue().getId()).isEqualTo(2L);
@@ -64,21 +71,35 @@ class OutboxRelaySchedulerTest {
     }
 
     @Test
-    void shouldScheduleExponentialBackoffAndEventuallyMarkFailed() {
-        OutboxEventEntity e = pendingEvent(9L, "ev-fail", "blobs/ff/9");
-        e.setRetryCount(7); // 第 8 次失败将标记 FAILED
+    void shouldNotMarkSentWhenBrokerNacksOrMandatoryMessageIsReturned() {
+        OutboxEventEntity nacked = pendingEvent(5L, "ev-nack", "blobs/cc/5");
+        OutboxEventEntity unroutable = pendingEvent(6L, "ev-return", "blobs/dd/6");
+        unroutable.setRetryCount(7); // 第 8 次失败将转入 FAILED
 
-        when(outboxEventMapper.selectList(any())).thenReturn(List.of(e));
-        when(outboxEventMapper.claimForDispatch(eq(9L), any(), any())).thenReturn(1);
-        doThrow(new AmqpException("Broker unreachable"))
-                .when(rabbitTemplate).convertAndSend(anyString(), anyString(), anyString());
+        when(outboxEventMapper.selectList(any())).thenReturn(List.of(nacked, unroutable));
+        when(outboxEventMapper.claimForDispatch(eq(5L), any(), any())).thenReturn(1);
+        when(outboxEventMapper.claimForDispatch(eq(6L), any(), any())).thenReturn(1);
+
+        doAnswer(inv -> {
+            CorrelationData cd = inv.getArgument(3);
+            if ("ev-nack".equals(cd.getId())) {
+                cd.getFuture().complete(new CorrelationData.Confirm(false, "disk alarm on broker"));
+            } else {
+                cd.setReturned(new ReturnedMessage(
+                        new Message(new byte[0], new MessageProperties()),
+                        312, "NO_ROUTE", StorageCleanupRabbitConfig.STORAGE_EXCHANGE, "bad.key"));
+                cd.getFuture().complete(new CorrelationData.Confirm(true, null));
+            }
+            return null;
+        }).when(rabbitTemplate).convertAndSend(anyString(), anyString(), anyString(), any(CorrelationData.class));
 
         int sent = scheduler.relayPendingEvents();
 
         assertThat(sent).isZero();
-        assertThat(e.getStatus()).isEqualTo(OutboxEventEntity.STATUS_FAILED);
-        assertThat(e.getRetryCount()).isEqualTo(8);
-        verify(outboxEventMapper).updateById(e);
+        assertThat(nacked.getStatus()).isEqualTo(OutboxEventEntity.STATUS_PENDING);
+        assertThat(nacked.getRetryCount()).isEqualTo(1);
+        assertThat(unroutable.getStatus()).isEqualTo(OutboxEventEntity.STATUS_FAILED);
+        assertThat(unroutable.getRetryCount()).isEqualTo(8);
     }
 
     private OutboxEventEntity pendingEvent(long id, String eventId, String storageKey) {

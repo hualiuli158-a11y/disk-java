@@ -8,6 +8,7 @@ import com.disk.core.cache.FileMetadataCache;
 import com.disk.core.entity.FileEntity;
 import com.disk.core.entity.FileVersionEntity;
 import com.disk.core.entity.PhysicalFileEntity;
+import com.disk.core.exception.PhysicalObjectEvictedException;
 import com.disk.core.mapper.FileMapper;
 import com.disk.core.mapper.FileVersionMapper;
 import com.disk.core.mapper.PhysicalFileMapper;
@@ -43,10 +44,10 @@ import java.util.stream.Collectors;
 
 /**
  * 文件正文在线更新与历史版本管理服务：
- * - PUT /api/files/{id}/content（If-Match 乐观锁 + UTF-8 校验 + 可选创建版本快照）
+ * - PUT /api/files/{id}/content（SELECT ... FOR UPDATE 当前读 + CAS 条件更新强乐观锁 + UTF-8 校验 + 可选版本快照）
  * - GET /api/files/{id}/versions
  * - GET /api/files/{id}/versions/{version_id}/download
- * - POST /api/files/{id}/versions/{version_id}/restore（If-Match 乐观锁回滚）
+ * - POST /api/files/{id}/versions/{version_id}/restore（If-Match 强乐观锁回滚）
  */
 @Slf4j
 @Service
@@ -97,9 +98,6 @@ public class FileVersionService {
             LocalDateTime updatedAt
     ) {}
 
-    /**
-     * 解析强 ETag（如 "\"<64-hex-sha256>\""），校验其合法性。
-     */
     public String parseStrongSha256Etag(String ifMatchHeader) {
         if (ifMatchHeader == null || ifMatchHeader.isBlank()) {
             throw new BizException(ErrorCode.PRECONDITION_REQUIRED, "缺少 If-Match 版本前置条件");
@@ -116,7 +114,7 @@ public class FileVersionService {
     }
 
     /**
-     * 更新文本文件正文内容（带 If-Match 乐观锁校验）。
+     * 更新文本文件正文内容（带 If-Match 乐观锁校验，且严防与物理块 GC 产生并发竞态）。
      */
     public UpdateContentResult updateFileContent(long userId, long fileId, String expectedSha256,
                                                  byte[] contentBytes, boolean createVersion) {
@@ -125,54 +123,70 @@ public class FileVersionService {
         }
         validateUtf8(contentBytes);
 
-        FileEntity file = requireActiveFile(userId, fileId);
-        PhysicalFileEntity currentPhysical = physicalFileMapper.selectById(file.getPhysicalFileId());
-        if (currentPhysical == null) {
+        // 事务外先快速预检一次，拦截明显的过时版本避免无谓写入对象存储
+        FileEntity preCheckFile = requireActiveFile(userId, fileId);
+        PhysicalFileEntity preCheckPhysical = physicalFileMapper.selectById(preCheckFile.getPhysicalFileId());
+        if (preCheckPhysical == null) {
             throw new BizException(ErrorCode.NOT_FOUND, "文件物理对象不存在");
         }
-        if (!currentPhysical.getSha256().equalsIgnoreCase(expectedSha256)) {
+        if (!preCheckPhysical.getSha256().equalsIgnoreCase(expectedSha256)) {
             throw new BizException(ErrorCode.PRECONDITION_FAILED, "文件已被其他操作修改，请刷新后重试");
         }
 
         String newSha256 = computeSha256(contentBytes);
         long newSize = contentBytes.length;
 
-        // 事务外先完成物理对象去重检查与写入，避免长耗时 I/O 占用数据库连接
         PhysicalFileEntity existingPhysical = physicalFileMapper.selectOne(
                 new LambdaQueryWrapper<PhysicalFileEntity>().eq(PhysicalFileEntity::getSha256, newSha256));
-        String newlyStoredKey = null;
-        String storageKeyToUse;
-        if (existingPhysical != null) {
-            storageKeyToUse = existingPhysical.getStorageKey();
-        } else {
-            storageKeyToUse = "blobs/" + newSha256.substring(0, 2) + "/" + newSha256 + "-" + UUID.randomUUID();
-            try (ByteArrayInputStream in = new ByteArrayInputStream(contentBytes)) {
-                storageClient.put(storageKeyToUse, in);
-            } catch (IOException e) {
-                throw new BizException(ErrorCode.STORAGE_ERROR, "写入对象存储失败: " + e.getMessage());
-            }
-            newlyStoredKey = storageKeyToUse;
-        }
+        boolean forceWriteBlob = (existingPhysical == null);
 
-        try {
-            final String finalStorageKey = storageKeyToUse;
-            UpdateContentResult result = transactionTemplate.execute(status ->
-                    commitContentUpdate(userId, fileId, expectedSha256, newSha256, newSize, finalStorageKey,
-                            createVersion, "edit", null)
-            );
-            newlyStoredKey = null;
-            metadataCache.evict(fileId);
-            quotaGuard.evict(userId);
-            return result;
-        } catch (RuntimeException ex) {
-            compensateNewlyStoredObject(newlyStoredKey);
-            throw ex;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            String newlyStoredKey = null;
+            String storageKeyToUse;
+            boolean hasFreshBlob;
+            if (!forceWriteBlob && existingPhysical != null) {
+                storageKeyToUse = existingPhysical.getStorageKey();
+                hasFreshBlob = false;
+            } else {
+                storageKeyToUse = "blobs/" + newSha256.substring(0, 2) + "/" + newSha256 + "-" + UUID.randomUUID();
+                try (ByteArrayInputStream in = new ByteArrayInputStream(contentBytes)) {
+                    storageClient.put(storageKeyToUse, in);
+                } catch (IOException e) {
+                    throw new BizException(ErrorCode.STORAGE_ERROR, "写入对象存储失败: " + e.getMessage());
+                }
+                newlyStoredKey = storageKeyToUse;
+                hasFreshBlob = true;
+            }
+
+            try {
+                final String finalStorageKey = storageKeyToUse;
+                final boolean finalHasFreshBlob = hasFreshBlob;
+                CommitOutcome outcome = transactionTemplate.execute(status ->
+                        commitContentUpdate(userId, fileId, expectedSha256, newSha256, newSize,
+                                finalStorageKey, finalHasFreshBlob, createVersion, "edit", null)
+                );
+                if (outcome == null) {
+                    throw new BizException(ErrorCode.INTERNAL_ERROR, "文件内容更新提交失败");
+                }
+                // 若并发上传同一新内容导致复用了他人刚插入的 storageKey，清理本次多余写入的副本
+                if (newlyStoredKey != null && !newlyStoredKey.equals(outcome.committedStorageKey())) {
+                    compensateNewlyStoredObject(newlyStoredKey);
+                }
+                newlyStoredKey = null;
+                metadataCache.evict(fileId);
+                quotaGuard.evict(userId);
+                return outcome.result();
+            } catch (PhysicalObjectEvictedException evicted) {
+                // 预检命中的物理块在加锁前恰好被并发 GC 回收：下一轮循环强制写入全新物理块，绝不复用旧 storageKey
+                forceWriteBlob = true;
+            } catch (RuntimeException ex) {
+                compensateNewlyStoredObject(newlyStoredKey);
+                throw ex;
+            }
         }
+        throw new BizException(ErrorCode.CONFLICT, "并发写入繁忙，请重试");
     }
 
-    /**
-     * 查询文件的历史版本列表（按版本 ID 倒序，标注当前生效版本）。
-     */
     public List<FileVersionItem> listFileVersions(long userId, long fileId) {
         FileEntity file = requireActiveFile(userId, fileId);
         List<FileVersionEntity> versions = fileVersionMapper.selectList(
@@ -214,9 +228,6 @@ public class FileVersionService {
         return items;
     }
 
-    /**
-     * 获取指定历史版本的下载元数据。
-     */
     public VersionDownloadMeta getVersionDownloadMeta(long userId, long fileId, long versionId) {
         FileEntity file = requireActiveFile(userId, fileId);
         FileVersionEntity version = requireFileVersion(fileId, versionId);
@@ -243,9 +254,6 @@ public class FileVersionService {
         }
     }
 
-    /**
-     * 将指定历史版本恢复为当前版本（带 If-Match 乐观锁校验，并追加一条 source="restore" 的新版本记录）。
-     */
     public UpdateContentResult restoreFileVersion(long userId, long fileId, long versionId, String expectedSha256) {
         requireActiveFile(userId, fileId);
         FileVersionEntity targetVersion = requireFileVersion(fileId, versionId);
@@ -254,22 +262,31 @@ public class FileVersionService {
             throw new BizException(ErrorCode.NOT_FOUND, "历史版本物理对象不存在");
         }
 
-        UpdateContentResult result = transactionTemplate.execute(status ->
+        CommitOutcome outcome = transactionTemplate.execute(status ->
                 commitContentUpdate(userId, fileId, expectedSha256,
                         targetPhysical.getSha256(), targetPhysical.getSize(), targetPhysical.getStorageKey(),
-                        true, "restore", versionId)
+                        false, true, "restore", versionId)
         );
+        if (outcome == null) {
+            throw new BizException(ErrorCode.INTERNAL_ERROR, "历史版本恢复提交失败");
+        }
         metadataCache.evict(fileId);
         quotaGuard.evict(userId);
-        return result;
+        return outcome.result();
     }
 
-    private UpdateContentResult commitContentUpdate(long userId, long fileId, String expectedSha256,
-                                                    String newSha256, long newSize, String storageKey,
-                                                    boolean createVersion, String versionSource,
-                                                    Long restoredFromVersionId) {
-        FileEntity file = requireActiveFile(userId, fileId);
-        PhysicalFileEntity oldPhysical = physicalFileMapper.selectById(file.getPhysicalFileId());
+    private record CommitOutcome(UpdateContentResult result, String committedStorageKey) {}
+
+    private CommitOutcome commitContentUpdate(long userId, long fileId, String expectedSha256,
+                                              String newSha256, long newSize, String storageKey,
+                                              boolean hasFreshBlob, boolean createVersion,
+                                              String versionSource, Long restoredFromVersionId) {
+        // 1. 当前读加行级排他锁，消除 MySQL RR 隔离级别下快照读并发覆盖漏洞
+        FileEntity lockedFile = fileMapper.selectActiveForUpdate(userId, fileId);
+        if (lockedFile == null) {
+            throw new BizException(ErrorCode.NOT_FOUND, "文件不存在或无权限访问");
+        }
+        PhysicalFileEntity oldPhysical = physicalFileMapper.selectById(lockedFile.getPhysicalFileId());
         if (oldPhysical == null) {
             throw new BizException(ErrorCode.NOT_FOUND, "文件物理对象不存在");
         }
@@ -277,22 +294,13 @@ public class FileVersionService {
             throw new BizException(ErrorCode.PRECONDITION_FAILED, "文件已被其他操作修改，请刷新后重试");
         }
 
-        // 1. 按新旧体积差值原子调整用户配额
-        long quotaDelta = newSize - oldPhysical.getSize();
-        if (quotaDelta > 0) {
-            int updated = userMapper.incrementQuotaIfEnough(userId, quotaDelta);
-            if (updated == 0) {
-                throw new BizException(ErrorCode.QUOTA_EXCEEDED, "剩余存储空间不足");
-            }
-        } else if (quotaDelta < 0) {
-            userMapper.decrementQuotaSafely(userId, -quotaDelta);
-        }
-
-        // 2. 获取或插入目标 physical_files 记录
+        // 2. 获取并锁定目标 physical_files 行（与物理删除路径在同一把行锁上串行化）
         LocalDateTime now = LocalDateTime.now();
-        PhysicalFileEntity targetPhysical = physicalFileMapper.selectOne(
-                new LambdaQueryWrapper<PhysicalFileEntity>().eq(PhysicalFileEntity::getSha256, newSha256));
+        PhysicalFileEntity targetPhysical = physicalFileMapper.selectBySha256ForUpdate(newSha256);
         if (targetPhysical == null) {
+            if (!hasFreshBlob) {
+                throw new PhysicalObjectEvictedException(newSha256);
+            }
             PhysicalFileEntity toInsert = new PhysicalFileEntity();
             toInsert.setSha256(newSha256);
             toInsert.setSize(newSize);
@@ -302,20 +310,35 @@ public class FileVersionService {
                 physicalFileMapper.insert(toInsert);
                 targetPhysical = toInsert;
             } catch (DuplicateKeyException dup) {
-                targetPhysical = physicalFileMapper.selectOne(
-                        new LambdaQueryWrapper<PhysicalFileEntity>().eq(PhysicalFileEntity::getSha256, newSha256));
+                targetPhysical = physicalFileMapper.selectBySha256ForUpdate(newSha256);
+                if (targetPhysical == null) {
+                    throw new PhysicalObjectEvictedException(newSha256);
+                }
             }
         }
 
-        // 3. 更新逻辑文件指向新物理对象
-        file.setPhysicalFileId(targetPhysical.getId());
-        file.setUpdatedAt(now);
-        fileMapper.updateById(file);
+        // 3. 按新旧体积差值原子调整用户配额
+        long quotaDelta = targetPhysical.getSize() - oldPhysical.getSize();
+        if (quotaDelta > 0) {
+            int updated = userMapper.incrementQuotaIfEnough(userId, quotaDelta);
+            if (updated == 0) {
+                throw new BizException(ErrorCode.QUOTA_EXCEEDED, "剩余存储空间不足");
+            }
+        } else if (quotaDelta < 0) {
+            userMapper.decrementQuotaSafely(userId, -quotaDelta);
+        }
 
-        // 4. 若请求要求保存版本或执行回滚，则追加历史版本记录（若为普通编辑且最新快照已指向同一物理块，则幂等跳过防冗余）
-        if (createVersion && shouldAppendVersionRecord(file.getId(), targetPhysical.getId(), versionSource)) {
+        // 4. 基于旧 physical_file_id 的原子 CAS 条件更新逻辑文件指针
+        int casUpdated = fileMapper.compareAndSwapPhysicalFile(
+                lockedFile.getId(), userId, oldPhysical.getId(), targetPhysical.getId(), now);
+        if (casUpdated == 0) {
+            throw new BizException(ErrorCode.PRECONDITION_FAILED, "文件已被其他操作修改，请刷新后重试");
+        }
+
+        // 5. 若请求要求保存版本或执行回滚，则追加历史版本记录（普通编辑若最新快照已指向同一物理块则幂等跳过）
+        if (createVersion && shouldAppendVersionRecord(lockedFile.getId(), targetPhysical.getId(), versionSource)) {
             FileVersionEntity version = new FileVersionEntity();
-            version.setFileId(file.getId());
+            version.setFileId(lockedFile.getId());
             version.setPhysicalFileId(targetPhysical.getId());
             version.setSource(versionSource);
             version.setRestoredFromVersionId(restoredFromVersionId);
@@ -323,13 +346,14 @@ public class FileVersionService {
             fileVersionMapper.insert(version);
         }
 
-        // 5. 若物理对象发生变更，检查旧物理块是否已无任何逻辑文件或历史版本引用，归零则同事务回收并异步删物理块
+        // 6. 若物理对象发生变更，锁定旧物理行并执行当前读引用核查，归零则同事务回收并写 Outbox
         if (!oldPhysical.getId().equals(targetPhysical.getId())) {
-            cleanupPhysicalIfUnreferenced(oldPhysical, "content_update_unreferenced:" + fileId);
+            cleanupPhysicalIfUnreferenced(oldPhysical.getId(), "content_update_unreferenced:" + fileId);
         }
 
-        return new UpdateContentResult(file.getId(), file.getName(), targetPhysical.getSize(),
-                targetPhysical.getSha256(), now);
+        UpdateContentResult res = new UpdateContentResult(
+                lockedFile.getId(), lockedFile.getName(), targetPhysical.getSize(), targetPhysical.getSha256(), now);
+        return new CommitOutcome(res, targetPhysical.getStorageKey());
     }
 
     private boolean shouldAppendVersionRecord(long fileId, long targetPhysicalId, String versionSource) {
@@ -343,14 +367,16 @@ public class FileVersionService {
         return latest == null || !latest.getPhysicalFileId().equals(targetPhysicalId);
     }
 
-    private void cleanupPhysicalIfUnreferenced(PhysicalFileEntity candidate, String reason) {
-        Long fileRefs = fileMapper.selectCount(new LambdaQueryWrapper<FileEntity>()
-                .eq(FileEntity::getPhysicalFileId, candidate.getId()));
-        Long versionRefs = fileVersionMapper.selectCount(new LambdaQueryWrapper<FileVersionEntity>()
-                .eq(FileVersionEntity::getPhysicalFileId, candidate.getId()));
-        if ((fileRefs == null || fileRefs == 0L) && (versionRefs == null || versionRefs == 0L)) {
-            physicalFileMapper.deleteById(candidate.getId());
-            outboxEventWriter.enqueueStorageDelete(candidate.getStorageKey(), reason);
+    private void cleanupPhysicalIfUnreferenced(long physicalId, String reason) {
+        PhysicalFileEntity lockedCandidate = physicalFileMapper.selectByIdForUpdate(physicalId);
+        if (lockedCandidate == null) {
+            return;
+        }
+        Long anyFileRef = fileMapper.findAnyIdByPhysicalFileIdForUpdate(physicalId);
+        Long anyVersionRef = fileVersionMapper.findAnyIdByPhysicalFileIdForUpdate(physicalId);
+        if (anyFileRef == null && anyVersionRef == null) {
+            physicalFileMapper.deleteById(physicalId);
+            outboxEventWriter.enqueueStorageDelete(lockedCandidate.getStorageKey(), reason);
         }
     }
 

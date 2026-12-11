@@ -103,6 +103,9 @@ class MapperSqlIntegrationTest {
         cfg.addMapper(CatalogQueryMapper.class);
         cfg.addMapper(UserMapper.class);
         cfg.addMapper(OutboxEventMapper.class);
+        cfg.addMapper(FileMapper.class);
+        cfg.addMapper(PhysicalFileMapper.class);
+        cfg.addMapper(FileVersionMapper.class);
 
         MybatisSqlSessionFactoryBean factoryBean = new MybatisSqlSessionFactoryBean();
         factoryBean.setDataSource(ds);
@@ -210,6 +213,34 @@ class MapperSqlIntegrationTest {
             LocalDateTime afterLease = leaseUntil.plusSeconds(1);
             assertThat(outboxMapper.claimForDispatch(10L, afterLease, afterLease.plusSeconds(60))).isEqualTo(1);
             assertThat(outboxMapper.selectById(10L).getStatus()).isEqualTo(OutboxEventEntity.STATUS_PENDING);
+        }
+    }
+
+    @Test
+    void fileCompareAndSwapAndPhysicalForUpdateLockSqlShouldPreventLostUpdates() {
+        jdbc.update("INSERT INTO physical_files (id, sha256, size, storage_key, created_at) VALUES " +
+                "(300, ?, 100, 'blobs/11/v1', '2026-01-01 00:00:00'), " +
+                "(301, ?, 200, 'blobs/22/v2', '2026-01-01 00:00:00')",
+                "1".repeat(64), "2".repeat(64));
+        jdbc.update("INSERT INTO files (id, user_id, folder_id, physical_file_id, name, deletion_key, created_at, updated_at) VALUES " +
+                "(50, 9, 1, 300, 'doc.md', '', '2026-01-01 00:00:00', '2026-01-01 00:00:00')");
+
+        try (SqlSession session = sqlSessionFactory.openSession(true)) {
+            FileMapper fileMapper = session.getMapper(FileMapper.class);
+            PhysicalFileMapper physicalMapper = session.getMapper(PhysicalFileMapper.class);
+
+            assertThat(fileMapper.selectActiveForUpdate(9L, 50L).getPhysicalFileId()).isEqualTo(300L);
+            assertThat(physicalMapper.selectByIdForUpdate(300L).getStorageKey()).isEqualTo("blobs/11/v1");
+            assertThat(physicalMapper.selectBySha256ForUpdate("2".repeat(64)).getId()).isEqualTo(301L);
+            assertThat(fileMapper.findAnyIdByPhysicalFileIdForUpdate(300L)).isEqualTo(50L);
+
+            LocalDateTime t1 = LocalDateTime.of(2026, 6, 1, 12, 1, 0);
+            // 第一个写入方携带旧 physical_file_id=300 CAS 成功 (返回 1)
+            assertThat(fileMapper.compareAndSwapPhysicalFile(50L, 9L, 300L, 301L, t1)).isEqualTo(1);
+            // 第二个并发写入方仍持旧快照 physical_file_id=300 CAS 必然失败 (返回 0)，阻止覆盖！
+            assertThat(fileMapper.compareAndSwapPhysicalFile(50L, 9L, 300L, 300L, t1.plusSeconds(1))).isEqualTo(0);
+            assertThat(fileMapper.findAnyIdByPhysicalFileIdForUpdate(300L)).isNull();
+            assertThat(fileMapper.findAnyIdByPhysicalFileIdForUpdate(301L)).isEqualTo(50L);
         }
     }
 }

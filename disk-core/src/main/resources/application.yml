@@ -1,5 +1,5 @@
 server:
-  port: ${PORT:8080}
+  port: ${PORT:8082}
   tomcat:
     threads:
       min-spare: 16
@@ -28,6 +28,10 @@ spring:
     port: ${RABBITMQ_PORT:5672}
     username: ${RABBITMQ_USER:disk}
     password: ${RABBITMQ_PASSWORD:disk123456}
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    template:
+      mandatory: true
     listener:
       simple:
         auto-startup: ${RABBITMQ_LISTENER_AUTO_START:true}

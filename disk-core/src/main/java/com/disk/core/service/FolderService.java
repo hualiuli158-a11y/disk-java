@@ -126,11 +126,17 @@ public class FolderService {
         return new FolderContents(folder, childFolders, childFiles);
     }
 
+    public static final long MAX_PAGINATION_OFFSET = 10_000L;
+
     public FolderContentsPage listContentsPage(long userId, long folderId, int page, int pageSize,
                                                String rawSort, String rawOrder) {
         requireActiveFolder(userId, folderId);
         int safePage = Math.max(1, page);
         int safePageSize = Math.min(Math.max(1, pageSize), 100);
+        long requestedOffset = (long) (safePage - 1) * safePageSize;
+        if (requestedOffset > MAX_PAGINATION_OFFSET) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "分页深度超出上限，请通过搜索或子目录缩小范围");
+        }
         String sort = normalizeSort(rawSort);
         String order = "desc".equalsIgnoreCase(rawOrder == null ? "" : rawOrder.trim()) ? "desc" : "asc";
 

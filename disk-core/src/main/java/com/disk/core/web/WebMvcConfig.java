@@ -13,7 +13,6 @@ public class WebMvcConfig implements WebMvcConfigurer {
 
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
-        registry.addInterceptor(jwtAuthInterceptor)
-                .addPathPatterns("/api/**");
+        registry.addInterceptor(jwtAuthInterceptor).addPathPatterns("/api/**");
     }
 }

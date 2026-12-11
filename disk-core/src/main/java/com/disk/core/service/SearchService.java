@@ -22,6 +22,7 @@ public class SearchService {
     public static final int DEFAULT_PAGE_SIZE = 50;
     public static final int MAX_PAGE_SIZE = 100;
     public static final int MAX_QUERY_LENGTH = 128;
+    public static final long MAX_PAGINATION_OFFSET = 10_000L;
 
     private final CatalogQueryMapper catalogQueryMapper;
 
@@ -71,6 +72,9 @@ public class SearchService {
             throw new BizException(ErrorCode.BAD_REQUEST, "每页数量必须大于等于 1");
         }
         int normalizedPageSize = Math.min(pageSize, MAX_PAGE_SIZE);
+        if ((long) (page - 1) * normalizedPageSize > MAX_PAGINATION_OFFSET) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "搜索翻页深度超出上限，请缩小搜索关键字范围");
+        }
 
         String type = normalizeType(rawType);
         String sort = normalizeSort(rawSort);

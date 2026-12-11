@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 
 import { createDemoApi } from '../demo/data';
+import { computeBlobSha256, computeSliceProofSha256 } from './sha256';
 
 export interface Profile {
   id: number;
@@ -62,7 +63,6 @@ export interface SearchQuery extends ContentQuery {
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 export const TOKEN_KEY = 'disk-front-access-token';
-const MAX_INSTANT_HASH_BYTES = 100 * 1024 * 1024;
 export const isOfflinePreview = import.meta.env.DEV && import.meta.env.MODE !== 'integration';
 
 export function getToken(): string | null {
@@ -135,25 +135,6 @@ function json(method: string, body: object): RequestInit {
   return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
 }
 
-async function computeFileSha256(file: File, signal?: AbortSignal): Promise<string | null> {
-  if (file.size <= 0 || file.size > MAX_INSTANT_HASH_BYTES || !globalThis.crypto?.subtle) return null;
-  try {
-    const buffer = await file.arrayBuffer();
-    if (signal?.aborted) throw new DOMException('Upload cancelled', 'AbortError');
-    const digest = await globalThis.crypto.subtle.digest('SHA-256', buffer);
-    if (signal?.aborted) throw new DOMException('Upload cancelled', 'AbortError');
-    const bytes = new Uint8Array(digest);
-    let hex = '';
-    for (let i = 0; i < bytes.length; i += 1) {
-      hex += bytes[i].toString(16).padStart(2, '0');
-    }
-    return hex;
-  } catch (cause) {
-    if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
-    return null;
-  }
-}
-
 export interface UploadedFileSummary {
   id: number;
   name: string;
@@ -161,8 +142,17 @@ export interface UploadedFileSummary {
   instant_upload?: boolean;
 }
 
+export interface InstantUploadChallenge {
+  token: string;
+  offset: number;
+  length: number;
+  nonce: string;
+}
+
 export interface InstantUploadProbeResult {
   hit: boolean;
+  challenge_required?: boolean;
+  challenge?: InstantUploadChallenge;
   file?: UploadedFileSummary;
 }
 
@@ -207,22 +197,48 @@ function xhrUploadWithProgress(folderId: number, file: File, signal: AbortSignal
 
 async function uploadWithProgress(folderId: number, file: File, signal: AbortSignal, onProgress: (percent: number) => void): Promise<UploadedFileSummary> {
   if (signal.aborted) throw new DOMException('Upload cancelled', 'AbortError');
-  const sha256 = await computeFileSha256(file, signal);
-  if (sha256) {
+  if (file.size > 0) {
+    let sha256: string | null = null;
     try {
-      const instant = await request<InstantUploadProbeResult>('/api/files/instant', {
-        ...json('POST', { folder_id: folderId, name: file.name, sha256 }),
-        signal,
-      });
-      if (instant.hit && instant.file && typeof instant.file.id === 'number') {
-        onProgress(100);
-        return { ...instant.file, instant_upload: true };
-      }
+      sha256 = await computeBlobSha256(file, signal);
     } catch (cause) {
       if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
-      // 认证过期、同名冲突、配额不足等明确业务错误直接终止，无需再白传整个文件流
-      if (cause instanceof ApiError && [400, 401, 403, 409, 413, 429, 507].includes(cause.status)) {
-        throw cause;
+    }
+    if (sha256) {
+      try {
+        let probe = await request<InstantUploadProbeResult>('/api/files/instant', {
+          ...json('POST', { folder_id: folderId, name: file.name, sha256 }),
+          signal,
+        });
+        if (!probe.hit && probe.challenge_required && probe.challenge) {
+          const proof = await computeSliceProofSha256(
+            file,
+            probe.challenge.offset,
+            probe.challenge.length,
+            probe.challenge.nonce,
+            signal,
+          );
+          probe = await request<InstantUploadProbeResult>('/api/files/instant', {
+            ...json('POST', {
+              folder_id: folderId,
+              name: file.name,
+              sha256,
+              challenge_token: probe.challenge.token,
+              proof_sha256: proof,
+            }),
+            signal,
+          });
+        }
+        if (probe.hit && probe.file && typeof probe.file.id === 'number') {
+          onProgress(100);
+          return { ...probe.file, instant_upload: true };
+        }
+      } catch (cause) {
+        if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
+        // 认证过期、同名冲突、配额不足等明确业务错误直接终止，无需再白传整个文件流
+        if (cause instanceof ApiError && [400, 401, 409, 413, 429, 507].includes(cause.status)) {
+          throw cause;
+        }
       }
     }
   }
@@ -293,8 +309,16 @@ const backendApi = {
   renameFile: (id: number, name: string) => request<{ id: number; name: string }>(`/api/files/${id}`, json('PATCH', { name })),
   moveFile: (id: number, folderId: number) => request<{ id: number; folder_id: number }>(`/api/files/${id}/move`, json('PATCH', { folder_id: folderId })),
   deleteFile: (id: number) => request<void>(`/api/files/${id}`, { method: 'DELETE' }),
-  tryInstantUpload: (folderId: number, name: string, sha256: string, signal?: AbortSignal) =>
-    request<InstantUploadProbeResult>('/api/files/instant', { ...json('POST', { folder_id: folderId, name, sha256 }), signal }),
+  tryInstantUpload: (folderId: number, name: string, sha256: string, challengeToken?: string, proofSha256?: string, signal?: AbortSignal) =>
+    request<InstantUploadProbeResult>('/api/files/instant', {
+      ...json('POST', {
+        folder_id: folderId,
+        name,
+        sha256,
+        ...(challengeToken ? { challenge_token: challengeToken, proof_sha256: proofSha256 } : {}),
+      }),
+      signal,
+    }),
   upload: (folderId: number, file: File, signal?: AbortSignal) => {
     const body = new FormData();
     body.set('folder_id', String(folderId));

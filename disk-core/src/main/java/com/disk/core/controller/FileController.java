@@ -57,7 +57,9 @@ public class FileController {
     public record InstantUploadRequest(
             @NotNull @JsonProperty("folder_id") @JsonAlias("folderId") Long folderId,
             @NotBlank String name,
-            @NotBlank String sha256
+            @NotBlank String sha256,
+            @JsonProperty("challenge_token") @JsonAlias("challengeToken") String challengeToken,
+            @JsonProperty("proof_sha256") @JsonAlias("proofSha256") String proofSha256
     ) {}
     public record RenameFileRequest(@NotBlank String name) {}
     public record MoveFileRequest(
@@ -70,15 +72,18 @@ public class FileController {
         return fileService.upload(UserContext.requireUserId(), folderId, file);
     }
 
-    @Operation(summary = "哈希秒传探测", description = "传入文件 SHA-256，命中物理对象库则零流量完成上传")
+    @Operation(summary = "哈希秒传探测与持有性证明提交", description = "首次传入 SHA-256 获取随机区间挑战，二次提交分片证明校验通过后零流量完成上传")
     @PostMapping("/instant")
-    public ResponseEntity<Map<String, Object>> instantUpload(@Valid @RequestBody InstantUploadRequest req) {
-        return fileService.tryInstantUpload(UserContext.requireUserId(), req.folderId(), req.name(), req.sha256())
-                .<ResponseEntity<Map<String, Object>>>map(res -> ResponseEntity.ok(Map.of(
-                        "hit", true,
-                        "file", res
-                )))
-                .orElseGet(() -> ResponseEntity.ok(Map.of("hit", false)));
+    public ResponseEntity<FileService.InstantUploadDecision> instantUpload(@Valid @RequestBody InstantUploadRequest req) {
+        FileService.InstantUploadDecision decision = fileService.probeOrCompleteInstantUpload(
+                UserContext.requireUserId(),
+                req.folderId(),
+                req.name(),
+                req.sha256(),
+                req.challengeToken(),
+                req.proofSha256()
+        );
+        return ResponseEntity.ok(decision);
     }
 
     @Operation(summary = "流式下载文件", description = "支持 ETag/If-None-Match 304 协商缓存与文本类 Gzip 压缩")

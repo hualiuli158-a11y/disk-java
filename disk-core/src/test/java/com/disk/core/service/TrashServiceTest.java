@@ -69,9 +69,10 @@ class TrashServiceTest {
         when(trashEntryMapper.selectOne(any())).thenReturn(entry);
         when(fileMapper.selectList(any())).thenReturn(List.of(file));
         when(physicalFileMapper.selectById(500L)).thenReturn(physical);
+        when(physicalFileMapper.selectByIdForUpdate(500L)).thenReturn(physical);
         when(fileVersionMapper.selectList(any())).thenReturn(List.of());
-        when(fileMapper.selectCount(any())).thenReturn(0L);
-        when(fileVersionMapper.selectCount(any())).thenReturn(0L);
+        when(fileMapper.findAnyIdByPhysicalFileIdForUpdate(500L)).thenReturn(null);
+        when(fileVersionMapper.findAnyIdByPhysicalFileIdForUpdate(500L)).thenReturn(null);
 
         int enqueued = trashService.permanentlyDelete(userId, trashId);
 
@@ -106,10 +107,11 @@ class TrashServiceTest {
         when(trashEntryMapper.selectOne(any())).thenReturn(entry);
         when(fileMapper.selectList(any())).thenReturn(List.of(file));
         when(physicalFileMapper.selectById(501L)).thenReturn(physical);
+        when(physicalFileMapper.selectByIdForUpdate(501L)).thenReturn(physical);
         when(fileVersionMapper.selectList(any())).thenReturn(List.of());
-        // 仍有其他用户的文件引用该物理对象
-        when(fileMapper.selectCount(any())).thenReturn(1L);
-        when(fileVersionMapper.selectCount(any())).thenReturn(0L);
+        // 仍有其他用户的文件引用该物理对象（当前读锁定探测返回非空文件 ID）
+        when(fileMapper.findAnyIdByPhysicalFileIdForUpdate(501L)).thenReturn(999L);
+        when(fileVersionMapper.findAnyIdByPhysicalFileIdForUpdate(501L)).thenReturn(null);
 
         int enqueued = trashService.permanentlyDelete(userId, trashId);
 

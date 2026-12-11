@@ -38,6 +38,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -142,6 +143,21 @@ class ControllerContractWebMvcTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.paths['10']").value("我的空间 / 笔记"))
                 .andExpect(jsonPath("$.paths['20']").value("我的空间 / 笔记 / 2026"));
+
+        when(fileService.probeOrCompleteInstantUpload(42L, 1L, "secret.pdf", newSha, null, null))
+                .thenReturn(FileService.InstantUploadDecision.challenge(
+                        new com.disk.core.service.InstantUploadChallengeService.ChallengeView("tok-1", 128L, 1024, "nonce-1")));
+
+        mockMvc.perform(post("/api/files/instant")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"folder_id\":1,\"name\":\"secret.pdf\",\"sha256\":\"" + newSha + "\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.hit").value(false))
+                .andExpect(jsonPath("$.challenge_required").value(true))
+                .andExpect(jsonPath("$.challenge.token").value("tok-1"))
+                .andExpect(jsonPath("$.challenge.offset").value(128))
+                .andExpect(jsonPath("$.challenge.length").value(1024));
 
         when(searchService.search(42L, "notes", null, 1, 50, null, null))
                 .thenReturn(new SearchService.SearchResult(

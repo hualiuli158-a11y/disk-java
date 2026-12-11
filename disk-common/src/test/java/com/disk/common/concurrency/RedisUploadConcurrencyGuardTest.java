@@ -34,7 +34,7 @@ class RedisUploadConcurrencyGuardTest {
     @Test
     @SuppressWarnings("unchecked")
     void shouldRejectWhenUserOrGlobalLimitReached() {
-        when(redisTemplate.execute(any(RedisScript.class), anyList(), any(), any(), any()))
+        when(redisTemplate.execute(any(RedisScript.class), anyList(), any(), any(), any(), any(), any(), any()))
                 .thenReturn(0L, -1L);
 
         assertThatThrownBy(() -> guard.acquire(1L))
@@ -51,13 +51,13 @@ class RedisUploadConcurrencyGuardTest {
     @Test
     @SuppressWarnings("unchecked")
     void shouldFailOpenWhenRedisDownAndSkipRelease() {
-        when(redisTemplate.execute(any(RedisScript.class), anyList(), any(), any(), any()))
+        when(redisTemplate.execute(any(RedisScript.class), anyList(), any(), any(), any(), any(), any(), any()))
                 .thenThrow(new RedisConnectionFailureException("Redis down"));
 
-        boolean acquired = guard.acquire(1L);
-        assertThat(acquired).isFalse();
+        String permit = guard.acquire(1L);
+        assertThat(permit).isNull();
 
-        guard.release(1L, acquired);
-        verify(redisTemplate, never()).execute(any(RedisScript.class), anyList());
+        guard.release(1L, permit);
+        verify(redisTemplate, never()).execute(any(RedisScript.class), anyList(), any());
     }
 }

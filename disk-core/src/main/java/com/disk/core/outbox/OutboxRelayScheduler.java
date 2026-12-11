@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -16,6 +17,7 @@ import org.springframework.stereotype.Component;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 本地消息表定时中继器（Transactional Outbox Relay）：
@@ -29,6 +31,7 @@ public class OutboxRelayScheduler {
 
     private static final int MAX_RETRY_COUNT = 8;
     private static final long CLAIM_LEASE_SECONDS = 60L;
+    private static final long CONFIRM_TIMEOUT_SECONDS = 5L;
 
     private final OutboxEventMapper outboxEventMapper;
     private final RabbitTemplate rabbitTemplate;
@@ -78,11 +81,23 @@ public class OutboxRelayScheduler {
                 node.path("reason").asText("")
         );
         String body = objectMapper.writeValueAsString(msg);
+        CorrelationData correlationData = new CorrelationData(event.getEventId());
         rabbitTemplate.convertAndSend(
                 StorageCleanupRabbitConfig.STORAGE_EXCHANGE,
                 StorageCleanupRabbitConfig.STORAGE_CLEANUP_ROUTING_KEY,
-                body
+                body,
+                correlationData
         );
+        // 必须等待 Broker 返回 Basic.Ack 且未被 mandatory 退回后，才允许将本地消息表状态推进为 SENT
+        CorrelationData.Confirm confirm = correlationData.getFuture().get(CONFIRM_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        if (confirm == null || !confirm.isAck()) {
+            String reason = confirm != null ? confirm.getReason() : "empty broker confirm";
+            throw new IllegalStateException("RabbitMQ broker NACKed outbox event " + event.getEventId() + ": " + reason);
+        }
+        if (correlationData.getReturned() != null) {
+            throw new IllegalStateException("RabbitMQ message unroutable for event " + event.getEventId()
+                    + ": " + correlationData.getReturned().getReplyText());
+        }
     }
 
     private void handleDispatchFailure(OutboxEventEntity event, Exception ex) {

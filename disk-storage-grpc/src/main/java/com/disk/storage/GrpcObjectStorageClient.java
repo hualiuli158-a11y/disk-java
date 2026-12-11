@@ -147,6 +147,53 @@ public class GrpcObjectStorageClient implements ObjectStorageClient {
     }
 
     @Override
+    public byte[] getRange(String key, long offset, int length) throws IOException {
+        if (offset < 0 || length < 0) {
+            throw new IllegalArgumentException("Negative offset or length");
+        }
+        if (length == 0) {
+            return new byte[0];
+        }
+        java.io.ByteArrayOutputStream slice = new java.io.ByteArrayOutputStream(length);
+        try (io.grpc.Context.CancellableContext ctx = io.grpc.Context.current().withCancellation()) {
+            ctx.run(() -> {
+                Iterator<GetReply> iterator = blockingStub
+                        .withDeadlineAfter(timeoutSeconds, TimeUnit.SECONDS)
+                        .get(GetRequest.newBuilder().setKey(key).build());
+                long position = 0L;
+                while (iterator.hasNext()) {
+                    GetReply reply = iterator.next();
+                    if (!reply.hasData()) {
+                        continue;
+                    }
+                    ByteString data = reply.getData();
+                    int chunkLen = data.size();
+                    long chunkStart = position;
+                    long chunkEnd = position + chunkLen;
+                    position = chunkEnd;
+
+                    long copyStart = Math.max(chunkStart, offset);
+                    long copyEnd = Math.min(chunkEnd, offset + length);
+                    if (copyStart < copyEnd) {
+                        ByteString sub = data.substring((int) (copyStart - chunkStart), (int) (copyEnd - chunkStart));
+                        slice.writeBytes(sub.toByteArray());
+                    }
+                    if (position >= offset + length) {
+                        // 已读满目标切片区间，主动取消后续服务端流传输以节省带宽
+                        ctx.cancel(null);
+                        break;
+                    }
+                }
+            });
+        } catch (RuntimeException ex) {
+            if (slice.size() < length) {
+                throw new IOException("gRPC range read failed for key=" + key, ex);
+            }
+        }
+        return slice.toByteArray();
+    }
+
+    @Override
     public void delete(String key) {
         blockingStub
                 .withDeadlineAfter(timeoutSeconds, TimeUnit.SECONDS)

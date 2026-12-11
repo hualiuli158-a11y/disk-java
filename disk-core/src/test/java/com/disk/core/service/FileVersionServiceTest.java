@@ -24,16 +24,17 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
-import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -81,7 +82,7 @@ class FileVersionServiceTest {
     }
 
     @Test
-    void shouldUpdateContentCreateVersionAndEvictCaches() throws Exception {
+    void shouldUpdateContentWithForUpdateAndCasCreateVersionAndEvictCaches() throws Exception {
         long userId = 1L;
         long fileId = 10L;
         String oldSha = "1".repeat(64);
@@ -101,8 +102,10 @@ class FileVersionServiceTest {
         oldPhysical.setStorageKey("blobs/11/old");
 
         when(fileMapper.selectOne(any())).thenReturn(file);
+        when(fileMapper.selectActiveForUpdate(userId, fileId)).thenReturn(file);
         when(physicalFileMapper.selectById(100L)).thenReturn(oldPhysical);
         when(physicalFileMapper.selectOne(any())).thenReturn(null);
+        when(physicalFileMapper.selectBySha256ForUpdate(anyString())).thenReturn(null);
         when(storageClient.put(anyString(), any())).thenReturn((long) newBytes.length);
         when(userMapper.incrementQuotaIfEnough(userId, newBytes.length - 10L)).thenReturn(1);
         doAnswer(inv -> {
@@ -110,39 +113,65 @@ class FileVersionServiceTest {
             p.setId(200L);
             return 1;
         }).when(physicalFileMapper).insert(any(PhysicalFileEntity.class));
+        when(fileMapper.compareAndSwapPhysicalFile(eq(fileId), eq(userId), eq(100L), eq(200L), any()))
+                .thenReturn(1);
+        when(physicalFileMapper.selectByIdForUpdate(100L)).thenReturn(oldPhysical);
+        when(fileMapper.findAnyIdByPhysicalFileIdForUpdate(100L)).thenReturn(null);
+        when(fileVersionMapper.findAnyIdByPhysicalFileIdForUpdate(100L)).thenReturn(1L);
 
         FileVersionService.UpdateContentResult res =
                 service.updateFileContent(userId, fileId, oldSha, newBytes, true);
 
         assertThat(res.id()).isEqualTo(fileId);
         assertThat(res.size()).isEqualTo(newBytes.length);
-        verify(fileMapper).updateById(any(FileEntity.class));
+        verify(fileMapper).compareAndSwapPhysicalFile(eq(fileId), eq(userId), eq(100L), eq(200L), any());
         verify(fileVersionMapper).insert(any(FileVersionEntity.class));
         verify(metadataCache).evict(fileId);
         verify(quotaGuard).evict(userId);
     }
 
     @Test
-    void shouldRejectUpdateWhenIfMatchShaDoesNotMatch() {
+    void shouldRejectWith412WhenCompareAndSwapFailsUnderConcurrency() throws Exception {
+        long userId = 1L;
+        long fileId = 10L;
+        String oldSha = "a".repeat(64);
+        byte[] newBytes = "concurrent edit".getBytes(StandardCharsets.UTF_8);
+
         FileEntity file = new FileEntity();
-        file.setId(10L);
-        file.setUserId(1L);
+        file.setId(fileId);
+        file.setUserId(userId);
+        file.setName("doc.md");
         file.setPhysicalFileId(100L);
         file.setDeletionKey("");
 
         PhysicalFileEntity oldPhysical = new PhysicalFileEntity();
         oldPhysical.setId(100L);
-        oldPhysical.setSha256("a".repeat(64));
+        oldPhysical.setSha256(oldSha);
         oldPhysical.setSize(10L);
 
         when(fileMapper.selectOne(any())).thenReturn(file);
+        when(fileMapper.selectActiveForUpdate(userId, fileId)).thenReturn(file);
         when(physicalFileMapper.selectById(100L)).thenReturn(oldPhysical);
+        when(physicalFileMapper.selectOne(any())).thenReturn(null);
+        when(physicalFileMapper.selectBySha256ForUpdate(anyString())).thenReturn(null);
+        when(storageClient.put(anyString(), any())).thenReturn((long) newBytes.length);
+        when(userMapper.incrementQuotaIfEnough(eq(userId), anyLong())).thenReturn(1);
+        doAnswer(inv -> {
+            PhysicalFileEntity p = inv.getArgument(0);
+            p.setId(205L);
+            return 1;
+        }).when(physicalFileMapper).insert(any(PhysicalFileEntity.class));
+        // 模拟 CAS 更新匹配行数为 0（已被另一并发请求率先更新）
+        when(fileMapper.compareAndSwapPhysicalFile(eq(fileId), eq(userId), eq(100L), eq(205L), any()))
+                .thenReturn(0);
 
-        assertThatThrownBy(() -> service.updateFileContent(
-                1L, 10L, "b".repeat(64), "hello".getBytes(StandardCharsets.UTF_8), false))
+        assertThatThrownBy(() -> service.updateFileContent(userId, fileId, oldSha, newBytes, false))
                 .isInstanceOf(BizException.class)
                 .extracting("errorCode")
                 .isEqualTo(ErrorCode.PRECONDITION_FAILED);
+
+        // 验证新写入的未提交物理对象已触发同步补偿删除
+        verify(storageClient).delete(anyString());
     }
 
     @Test
@@ -179,10 +208,16 @@ class FileVersionServiceTest {
         oldPhysical.setStorageKey("blobs/dd/old");
 
         when(fileMapper.selectOne(any())).thenReturn(file);
+        when(fileMapper.selectActiveForUpdate(userId, fileId)).thenReturn(file);
         when(fileVersionMapper.selectOne(any())).thenReturn(targetVersion);
         when(physicalFileMapper.selectById(100L)).thenReturn(oldPhysical);
         when(physicalFileMapper.selectById(200L)).thenReturn(currentPhysical);
-        when(physicalFileMapper.selectOne(any())).thenReturn(oldPhysical);
+        when(physicalFileMapper.selectBySha256ForUpdate(oldSha)).thenReturn(oldPhysical);
+        when(fileMapper.compareAndSwapPhysicalFile(eq(fileId), eq(userId), eq(200L), eq(100L), any()))
+                .thenReturn(1);
+        when(physicalFileMapper.selectByIdForUpdate(200L)).thenReturn(currentPhysical);
+        when(fileMapper.findAnyIdByPhysicalFileIdForUpdate(200L)).thenReturn(null);
+        when(fileVersionMapper.findAnyIdByPhysicalFileIdForUpdate(200L)).thenReturn(1L);
 
         FileVersionService.UpdateContentResult res =
                 service.restoreFileVersion(userId, fileId, versionId, currentSha);
@@ -216,8 +251,10 @@ class FileVersionServiceTest {
         transientOld.setStorageKey("blobs/22/transient-old");
 
         when(fileMapper.selectOne(any())).thenReturn(file);
+        when(fileMapper.selectActiveForUpdate(userId, fileId)).thenReturn(file);
         when(physicalFileMapper.selectById(150L)).thenReturn(transientOld);
         when(physicalFileMapper.selectOne(any())).thenReturn(null);
+        when(physicalFileMapper.selectBySha256ForUpdate(anyString())).thenReturn(null);
         when(storageClient.put(anyString(), any())).thenReturn((long) newBytes.length);
         when(userMapper.incrementQuotaIfEnough(userId, newBytes.length - 8L)).thenReturn(1);
         doAnswer(inv -> {
@@ -225,8 +262,11 @@ class FileVersionServiceTest {
             p.setId(250L);
             return 1;
         }).when(physicalFileMapper).insert(any(PhysicalFileEntity.class));
-        when(fileMapper.selectCount(any())).thenReturn(0L);
-        when(fileVersionMapper.selectCount(any())).thenReturn(0L);
+        when(fileMapper.compareAndSwapPhysicalFile(eq(fileId), eq(userId), eq(150L), eq(250L), any()))
+                .thenReturn(1);
+        when(physicalFileMapper.selectByIdForUpdate(150L)).thenReturn(transientOld);
+        when(fileMapper.findAnyIdByPhysicalFileIdForUpdate(150L)).thenReturn(null);
+        when(fileVersionMapper.findAnyIdByPhysicalFileIdForUpdate(150L)).thenReturn(null);
 
         service.updateFileContent(userId, fileId, oldSha, newBytes, false);
 
@@ -255,8 +295,10 @@ class FileVersionServiceTest {
         snapshotOld.setStorageKey("blobs/33/snapshot-old");
 
         when(fileMapper.selectOne(any())).thenReturn(file);
+        when(fileMapper.selectActiveForUpdate(userId, fileId)).thenReturn(file);
         when(physicalFileMapper.selectById(160L)).thenReturn(snapshotOld);
         when(physicalFileMapper.selectOne(any())).thenReturn(null);
+        when(physicalFileMapper.selectBySha256ForUpdate(anyString())).thenReturn(null);
         when(storageClient.put(anyString(), any())).thenReturn((long) newBytes.length);
         when(userMapper.incrementQuotaIfEnough(userId, newBytes.length - 8L)).thenReturn(1);
         doAnswer(inv -> {
@@ -264,13 +306,15 @@ class FileVersionServiceTest {
             p.setId(260L);
             return 1;
         }).when(physicalFileMapper).insert(any(PhysicalFileEntity.class));
-        when(fileMapper.selectCount(any())).thenReturn(0L);
-        when(fileVersionMapper.selectCount(any())).thenReturn(1L);
+        when(fileMapper.compareAndSwapPhysicalFile(eq(fileId), eq(userId), eq(160L), eq(260L), any()))
+                .thenReturn(1);
+        when(physicalFileMapper.selectByIdForUpdate(160L)).thenReturn(snapshotOld);
+        when(fileMapper.findAnyIdByPhysicalFileIdForUpdate(160L)).thenReturn(null);
+        when(fileVersionMapper.findAnyIdByPhysicalFileIdForUpdate(160L)).thenReturn(77L);
 
         service.updateFileContent(userId, fileId, oldSha, newBytes, false);
 
-        org.mockito.Mockito.verify(physicalFileMapper, org.mockito.Mockito.never()).deleteById(160L);
-        org.mockito.Mockito.verify(outboxEventWriter, org.mockito.Mockito.never())
-                .enqueueStorageDelete(eq("blobs/33/snapshot-old"), anyString());
+        verify(physicalFileMapper, never()).deleteById(160L);
+        verify(outboxEventWriter, never()).enqueueStorageDelete(eq("blobs/33/snapshot-old"), anyString());
     }
 }

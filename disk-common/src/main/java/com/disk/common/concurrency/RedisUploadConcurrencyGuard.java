@@ -8,16 +8,19 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 
 import java.util.List;
+import java.util.UUID;
 
 /**
- * 基于 Redis + Lua 的分布式并发上传准入限流器。
- * 相比单机 AtomicInteger/Semaphore，多实例集群部署时所有节点共享同一份单用户与全局并发配额。
+ * 基于 Redis ZSET 独立租约 + Lua 的分布式并发上传准入限流器。
+ * 每次上传生成唯一 permitToken 并写入到期时间戳 score：
+ * - 任一节点宕机泄漏的名额在租约到期后会被 ZREMRANGEBYSCORE 独立精准回收，不受持续流量刷新全局 key TTL 的影响；
+ * - 释放时按 permitToken 幂等 ZREM，不会误扣其他并发请求的名额。
  */
 @Slf4j
 public class RedisUploadConcurrencyGuard {
 
-    private static final String USER_KEY_PREFIX = "disk:upload:inflight:user:";
-    private static final String GLOBAL_KEY = "disk:upload:inflight:global";
+    private static final String USER_KEY_PREFIX = "disk:upload:lease:user:";
+    private static final String GLOBAL_KEY = "disk:upload:lease:global";
 
     private final StringRedisTemplate redisTemplate;
     private final int userLimit;
@@ -45,11 +48,17 @@ public class RedisUploadConcurrencyGuard {
     }
 
     /**
-     * 申请上传并发名额；超限时直接抛出 429 TOO_MANY_REQUESTS。
-     * 返回 true 表示本次确实在 Redis 占用了一个名额，需要在 finally 中调用 release。
+     * 申请上传并发租约；超限时直接抛出 429 TOO_MANY_REQUESTS。
+     * 返回非空 permitToken 表示已在 Redis 占用租约，需在 finally 中传入 release；
+     * 若 Redis 故障降级放行则返回 null。
      */
-    public boolean acquire(long userId) {
+    public String acquire(long userId) {
         String userKey = USER_KEY_PREFIX + userId;
+        String permitToken = UUID.randomUUID().toString();
+        long nowMs = System.currentTimeMillis();
+        long expireAtMs = nowMs + leaseSeconds * 1000L;
+        long containerTtlSeconds = leaseSeconds + 60L;
+
         Long result;
         try {
             result = redisTemplate.execute(
@@ -57,16 +66,18 @@ public class RedisUploadConcurrencyGuard {
                     List.of(userKey, GLOBAL_KEY),
                     String.valueOf(userLimit),
                     String.valueOf(globalLimit),
-                    String.valueOf(leaseSeconds)
+                    String.valueOf(nowMs),
+                    String.valueOf(expireAtMs),
+                    permitToken,
+                    String.valueOf(containerTtlSeconds)
             );
         } catch (Exception e) {
-            // Redis 不可用时记录告警并降级放行，避免缓存中间件故障阻断核心上传（生产可按策略改为 fail-closed）
             log.warn("Redis upload concurrency guard unavailable, degrading to pass-through: {}", e.getMessage());
-            return false;
+            return null;
         }
 
         if (result == null || result == 1L) {
-            return true;
+            return permitToken;
         }
         if (result == 0L) {
             throw new BizException(ErrorCode.TOO_MANY_REQUESTS, "当前用户同时上传任务数已达上限(" + userLimit + ")");
@@ -74,15 +85,15 @@ public class RedisUploadConcurrencyGuard {
         throw new BizException(ErrorCode.TOO_MANY_REQUESTS, "系统全局并发上传任务繁忙，请稍后重试");
     }
 
-    public void release(long userId, boolean acquired) {
-        if (!acquired) {
+    public void release(long userId, String permitToken) {
+        if (permitToken == null || permitToken.isBlank()) {
             return;
         }
         String userKey = USER_KEY_PREFIX + userId;
         try {
-            redisTemplate.execute(releaseScript, List.of(userKey, GLOBAL_KEY));
+            redisTemplate.execute(releaseScript, List.of(userKey, GLOBAL_KEY), permitToken);
         } catch (Exception e) {
-            log.warn("Failed to release upload concurrency slot for user {}: {}", userId, e.getMessage());
+            log.warn("Failed to release upload concurrency lease for user {}: {}", userId, e.getMessage());
         }
     }
 }

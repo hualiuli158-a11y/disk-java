@@ -330,11 +330,18 @@ export function createDemoApi(): BackendApi {
       trashedFiles.add(id);
       markTrash('file', id, item.name, item.parent_id);
     },
-    tryInstantUpload: async (folderId, name, sha256Value, signal) => {
+    tryInstantUpload: async (folderId, name, sha256Value, challengeToken, proofSha256, signal) => {
       checkSignal(signal);
       folderAt(folderId);
       const hit = [...files.values()].find(f => !trashedFiles.has(f.item.id) && f.item.sha256 === sha256Value);
       if (!hit) return { hit: false };
+      if (!challengeToken || !proofSha256) {
+        return {
+          hit: false,
+          challenge_required: true,
+          challenge: { token: 'demo-token', offset: 0, length: Math.min(hit.blob.size, 64), nonce: 'demo-nonce' },
+        };
+      }
       const created = addFile(folderId, name, hit.blob);
       return { hit: true, file: { id: created.item.id, name, folder_id: folderId, instant_upload: true } };
     },

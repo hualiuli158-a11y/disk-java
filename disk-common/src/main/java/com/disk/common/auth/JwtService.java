@@ -14,7 +14,7 @@ import java.time.Instant;
 import java.util.Date;
 
 /**
- * 无状态 JWT 签发与校验服务（与线上 Go/C++ 版对齐）。
+ * 无状态 JWT 签发与校验服务。
  */
 public class JwtService {
 

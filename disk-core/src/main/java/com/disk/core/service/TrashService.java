@@ -238,20 +238,21 @@ public class TrashService {
         }
 
         int enqueuedCleanups = 0;
-        for (Long physicalId : candidatePhysicalIds) {
-            Long fileRefs = fileMapper.selectCount(new LambdaQueryWrapper<FileEntity>()
-                    .eq(FileEntity::getPhysicalFileId, physicalId));
-            Long versionRefs = fileVersionMapper.selectCount(new LambdaQueryWrapper<FileVersionEntity>()
-                    .eq(FileVersionEntity::getPhysicalFileId, physicalId));
+        // 按物理文件 ID 升序加锁，避免多事务并发永久删除时出现循环等待死锁
+        List<Long> sortedPhysicalIds = candidatePhysicalIds.stream().sorted().toList();
+        for (Long physicalId : sortedPhysicalIds) {
+            PhysicalFileEntity lockedPhysical = physicalFileMapper.selectByIdForUpdate(physicalId);
+            if (lockedPhysical == null) {
+                continue;
+            }
+            Long anyFileRef = fileMapper.findAnyIdByPhysicalFileIdForUpdate(physicalId);
+            Long anyVersionRef = fileVersionMapper.findAnyIdByPhysicalFileIdForUpdate(physicalId);
 
-            if ((fileRefs == null || fileRefs == 0L) && (versionRefs == null || versionRefs == 0L)) {
-                PhysicalFileEntity physical = physicalFileMapper.selectById(physicalId);
-                if (physical != null) {
-                    physicalFileMapper.deleteById(physicalId);
-                    // 同事务内写入本地消息表，保证 DB 提交成功则物理清理事件必达
-                    outboxEventWriter.enqueueStorageDelete(physical.getStorageKey(), "trash_permanent_delete:" + trashId);
-                    enqueuedCleanups++;
-                }
+            if (anyFileRef == null && anyVersionRef == null) {
+                physicalFileMapper.deleteById(physicalId);
+                // 同事务内写入本地消息表，保证 DB 提交成功则物理清理事件必达
+                outboxEventWriter.enqueueStorageDelete(lockedPhysical.getStorageKey(), "trash_permanent_delete:" + trashId);
+                enqueuedCleanups++;
             }
         }
         return enqueuedCleanups;

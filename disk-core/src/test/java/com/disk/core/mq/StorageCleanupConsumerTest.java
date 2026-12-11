@@ -16,6 +16,7 @@ import java.io.IOException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -42,13 +43,27 @@ class StorageCleanupConsumerTest {
         String payload = objectMapper.writeValueAsString(
                 new StorageCleanupMessage("evt-1", "blobs/aa/file1", "trash_permanent_delete:1"));
 
-        // 第一次 SET NX 成功，第二次重复投递 SET NX 返回 false
-        when(valueOperations.setIfAbsent(anyString(), anyString(), any())).thenReturn(true, false);
+        // 第一次 SET NX (PROCESSING) 成功并在删除后升级为 DONE，第二次重复投递读取到 DONE 自动跳过
+        when(valueOperations.setIfAbsent(anyString(), eq("PROCESSING"), any())).thenReturn(true, false);
+        when(valueOperations.get("disk:mq:consumed:cleanup:evt-1")).thenReturn("DONE");
 
         consumer.onCleanupMessage(payload);
         consumer.onCleanupMessage(payload);
 
         verify(storageClient, times(1)).delete("blobs/aa/file1");
+        verify(valueOperations).set(eq("disk:mq:consumed:cleanup:evt-1"), eq("DONE"), any());
+    }
+
+    @Test
+    void shouldThrowRetryableExceptionInsteadOfSkippingWhenAnotherWorkerIsStillProcessing() throws Exception {
+        String payload = objectMapper.writeValueAsString(
+                new StorageCleanupMessage("evt-inflight", "blobs/aa/inflight", "trash_permanent_delete:9"));
+
+        when(valueOperations.setIfAbsent(anyString(), eq("PROCESSING"), any())).thenReturn(false);
+        when(valueOperations.get("disk:mq:consumed:cleanup:evt-inflight")).thenReturn("PROCESSING");
+
+        assertThatThrownBy(() -> consumer.onCleanupMessage(payload))
+                .isInstanceOf(IllegalStateException.class);
     }
 
     @Test

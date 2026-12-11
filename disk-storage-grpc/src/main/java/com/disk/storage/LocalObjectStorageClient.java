@@ -57,6 +57,38 @@ public class LocalObjectStorageClient implements ObjectStorageClient {
     }
 
     @Override
+    public byte[] getRange(String key, long offset, int length) throws IOException {
+        if (offset < 0 || length < 0) {
+            throw new IllegalArgumentException("Negative offset or length");
+        }
+        if (length == 0) {
+            return new byte[0];
+        }
+        Path target = resolveSafePath(key);
+        try (var channel = Files.newByteChannel(target, java.nio.file.StandardOpenOption.READ)) {
+            long size = channel.size();
+            if (offset >= size) {
+                return new byte[0];
+            }
+            int toRead = (int) Math.min(length, size - offset);
+            channel.position(offset);
+            java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(toRead);
+            while (buf.hasRemaining()) {
+                if (channel.read(buf) < 0) {
+                    break;
+                }
+            }
+            if (buf.position() == toRead) {
+                return buf.array();
+            }
+            byte[] partial = new byte[buf.position()];
+            buf.flip();
+            buf.get(partial);
+            return partial;
+        }
+    }
+
+    @Override
     public void delete(String key) throws IOException {
         Path target = resolveSafePath(key);
         Files.deleteIfExists(target);

@@ -26,6 +26,9 @@ class LocalObjectStorageClientTest {
             assertThat(read).isEqualTo(payload.length);
             assertThat(out.toByteArray()).isEqualTo(payload);
 
+            byte[] slice = client.getRange("blobs/a/file1.bin", 6, 9);
+            assertThat(new String(slice, StandardCharsets.UTF_8)).isEqualTo("disk-java");
+
             List<ObjectStorageClient.StoredObjectMeta> listed = client.list("blobs/", "", 10);
             assertThat(listed).hasSize(1);
             assertThat(listed.get(0).key()).isEqualTo("blobs/a/file1.bin");
